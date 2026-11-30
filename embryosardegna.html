@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Embryo Sardegna - Follicular Dynamic Evaluation</title>
 <link rel="icon" type="image/jpeg" href="assets/images/embryosardegna-logo.jpg">
-<link rel="stylesheet" href="assets/styles/app.css?v=1.5">
+<link rel="stylesheet" href="assets/styles/app.css?v=1.5-ui2">
 </head>
 <body data-theme="dark">
 <script>
@@ -80,6 +80,9 @@
         <div class="header-status-main">
           <button class="session-chip" id="openSessionModalBtn" type="button">Sessione: --</button>
           <input type="text" id="sheepId" placeholder="Animale selezionato" readonly>
+          <button class="editor-jump-btn" id="openVisitEntryBtn" type="button" aria-controls="visitEntryTools" hidden>
+            Vai all&#39;ecografia <span aria-hidden="true">&#x2193;</span>
+          </button>
           <div class="date-badge" id="dateBadge"></div>
         </div>
       </div>
@@ -164,9 +167,8 @@
 
     <section class="scan-section editor-focus-section">
       <div class="scan-section-header">
-        <div>
-          <div class="card-title">Nuova Ecografia / Editor</div>
-          <div class="workspace-subheading">Editor operativo collegato all'animale selezionato</div>
+        <div class="editor-identity">
+          <div class="card-title">Editor ecografico</div>
         </div>
         <div class="scan-section-actions">
           <button class="clr-btn" id="newVisitFromScratchBtn" type="button">Nuova visita</button>
@@ -295,9 +297,9 @@
       </div>
 
       <div class="main">
-        <div class="card full panel-structure-tray">
+        <div class="card full panel-structure-tray" id="visitEntryTools" role="region" aria-labelledby="visitEntryToolsTitle" tabindex="-1">
           <div class="card-header">
-            <div class="card-title">&#x1F4E6; Struttura da aggiungere - seleziona e tocca l'ovaio</div>
+            <div class="card-title" id="visitEntryToolsTitle">&#x1F4E6; Struttura da aggiungere - seleziona e tocca l'ovaio</div>
           </div>
           <div class="card-body">
             <div class="tray-row" id="tray"></div>
@@ -315,12 +317,6 @@
             </div>
             <button class="clr-btn" id="clearSelectionBtn" type="button">&#x2715; Deseleziona</button>
           </div>
-        </div>
-
-        <div class="full ovary-actions">
-          <button class="clr-btn ovary-swap-btn" id="swapOvarySidesBtn" type="button" aria-controls="canvasL canvasR" title="Scambia tutti i rilievi tra i due ovai" disabled>
-            <span class="ovary-swap-icon" aria-hidden="true">&#x21C4;</span> Scambia SX/DX
-          </button>
         </div>
 
         <div class="card">
@@ -341,6 +337,20 @@
           <div class="canvas-wrap">
             <canvas class="ov-canvas" id="canvasR" width="280" height="220"></canvas>
           </div>
+        </div>
+
+        <div class="full ovary-actions">
+          <div class="editor-identity ovary-visit-identity">
+            <div class="card-title">Animale</div>
+            <div class="editor-animal-code" id="editorAnimalCode">Nessun animale selezionato</div>
+          </div>
+          <div class="ovary-action-group">
+            <button class="clr-btn ovary-swap-btn" id="swapOvarySidesBtn" type="button" aria-controls="canvasL canvasR" title="Scambia tutti i rilievi tra i due ovai" disabled>
+              <span class="ovary-swap-icon" aria-hidden="true">&#x21C4;</span> Scambia SX/DX
+            </button>
+            <button class="clr-btn" id="resetVisitEditorBtn" type="button">Reset editor</button>
+          </div>
+          <button class="primary-btn save-visit-action" id="saveVisitNearCanvasBtn" type="button" aria-describedby="editorAnimalCode">Salva nuova visita</button>
         </div>
 
         <div class="card full panel-counts">
@@ -587,8 +597,7 @@
       </div>
 
       <div class="editor-submit-bar">
-        <button class="clr-btn" id="resetVisitEditorBtn" type="button">Reset editor</button>
-        <button class="primary-btn" id="saveVisitBtn" type="button">Salva nuova visita</button>
+        <button class="primary-btn save-visit-action" id="saveVisitBtn" type="button">Salva nuova visita</button>
       </div>
     </section>
     </section>
@@ -1064,7 +1073,7 @@
 <script src="assets/scripts/repositories/localPersistence.js?v=1.5"></script>
 <script src="assets/scripts/repositories/syncedRepository.js?v=1.5"></script>
 <script src="assets/scripts/repositories/bootstrap.js?v=1.5"></script>
-<script src="assets/scripts/dom.js?v=1.5"></script>
+<script src="assets/scripts/dom.js?v=1.5-ui2"></script>
 <script src="assets/scripts/theme.js?v=1.5"></script>
 <script src="assets/scripts/session.js?v=1.5"></script>
 <script src="assets/scripts/ui.js?v=1.5"></script>
@@ -1074,12 +1083,12 @@
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
 <script src="assets/scripts/export.js?v=1.5"></script>
 <script src="assets/scripts/backup.js?v=1.5"></script>
-<script src="assets/scripts/navigation.js?v=1.5"></script>
+<script src="assets/scripts/navigation.js?v=1.5-ui2"></script>
 <script src="assets/scripts/attachmentViewer.js?v=1.5"></script>
-<script src="assets/scripts/workspace.js?v=1.5"></script>
+<script src="assets/scripts/workspace.js?v=1.5-ui2"></script>
 <script src="assets/scripts/managementView.js?v=1.5"></script>
 <script src="assets/scripts/analyticsView.js?v=1.5"></script>
-<script src="assets/scripts/visitEditor.js?v=1.5"></script>
+<script src="assets/scripts/visitEditor.js?v=1.5-ui2"></script>
 <script src="assets/scripts/app.js?v=1.5"></script>
 </body>
 </html>

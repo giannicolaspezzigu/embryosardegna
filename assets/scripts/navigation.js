@@ -68,6 +68,12 @@
         this.show("analytics");
       });
 
+      refs.openVisitEntryBtn?.addEventListener("click", () => {
+        this.show("operational");
+        refs.visitEntryTools.focus({ preventScroll: true });
+        refs.visitEntryTools.scrollIntoView({ block: "start" });
+      });
+
       this.show("operational");
       initHeaderScrollBehavior();
     },

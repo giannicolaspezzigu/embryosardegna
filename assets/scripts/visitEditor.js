@@ -199,12 +199,18 @@
     return "Salva nuova visita";
   }
 
+  function getSaveVisitButtons() {
+    const refs = app.dom?.refs;
+    return refs?.saveVisitButtons || (refs?.saveVisitBtn ? [refs.saveVisitBtn] : []);
+  }
+
   function updateSaveVisitButtonLabel() {
-    if (app.dom && app.dom.refs && app.dom.refs.saveVisitBtn) {
-      app.dom.refs.saveVisitBtn.textContent = getSaveVisitButtonLabel();
-      app.dom.refs.saveVisitBtn.disabled =
-        editorState.saving || (Boolean(editorState.editingVisit) && !editorState.dirty);
-    }
+    const label = getSaveVisitButtonLabel();
+    const disabled = editorState.saving || (Boolean(editorState.editingVisit) && !editorState.dirty);
+    getSaveVisitButtons().forEach((button) => {
+      button.textContent = label;
+      button.disabled = disabled;
+    });
   }
 
   function warnBeforeLeavingUnsaved(event) {
@@ -1099,10 +1105,10 @@
     refreshOvarySwapButton,
 
     bindEvents() {
-      app.dom.refs.saveVisitBtn.addEventListener("click", () => {
-        this.saveCurrentVisit();
-      });
       const refs = app.dom.refs;
+      getSaveVisitButtons().forEach((button) => {
+        button.addEventListener("click", () => this.saveCurrentVisit());
+      });
       refs.unsavedVisitDialog.addEventListener("cancel", (event) => {
         if (editorState.saving) {
           event.preventDefault();

@@ -1339,7 +1339,14 @@
     },
 
     syncSelectedAnimalToEditor(animal) {
-      app.dom.refs.sheepId.value = animal ? animal.animalCode : "";
+      const refs = app.dom.refs;
+      refs.sheepId.value = animal ? animal.animalCode : "";
+      if (refs.editorAnimalCode) {
+        refs.editorAnimalCode.textContent = animal ? animal.animalCode : "Nessun animale selezionato";
+      }
+      if (refs.openVisitEntryBtn) {
+        refs.openVisitEntryBtn.hidden = !animal;
+      }
       if (app.visitEditor && typeof app.visitEditor.updatePostPartumDaysDisplay === "function") {
         app.visitEditor.updatePostPartumDaysDisplay();
       }
