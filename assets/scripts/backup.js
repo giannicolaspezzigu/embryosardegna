@@ -212,7 +212,10 @@
     }
   }
 
-  async function upsertAnimal(repository, clinicId, animal) {
+  async function upsertAnimal(repository, clinicId, animal, peerIds) {
+    if (typeof repository.restoreAnimalRecord === "function") {
+      return repository.restoreAnimalRecord(animal, peerIds);
+    }
     try {
       await repository.getAnimal(clinicId, animal.id);
       return repository.updateAnimal(animal.id, animal, { clinicId });
@@ -276,6 +279,13 @@
     const animals = toArray(validatedPayload.animals);
     const visits = toArray(validatedPayload.visits);
     const pregnancyChecks = toArray(validatedPayload.pregnancyChecks);
+    const animalIds = new Set();
+    for (const animal of animals) {
+      if (!animal || typeof animal.id !== "string" || !animal.id.trim() || animalIds.has(animal.id.trim())) {
+        throw new Error("Backup con identificativi animale mancanti o ripetuti. Nessun dato importato.");
+      }
+      animalIds.add(animal.id.trim());
+    }
 
     await repository.getClinic(resolvedClinicId);
 
@@ -287,12 +297,20 @@
     importedSessionIds[app.domain.modelUtils.UNASSIGNED_SESSION_ID] =
       importedSessionIds[app.domain.modelUtils.UNASSIGNED_SESSION_ID] || (await repository.getSession(resolvedClinicId, app.domain.modelUtils.UNASSIGNED_SESSION_ID));
 
-    for (let index = 0; index < animals.length; index += 1) {
-      const importedAnimal = await upsertAnimal(
-        repository,
-        resolvedClinicId,
-        remapAnimalRecord(animals[index], resolvedClinicId, importedSessionIds)
-      );
+    const restoredAnimals = animals.map((animal) => app.domain.normalizers.animal(
+      remapAnimalRecord(animal, resolvedClinicId, importedSessionIds)
+    ));
+    const historicalGroups = new Map();
+    for (const animal of restoredAnimals) {
+      const key = app.repositories.animalSessionCodeKey(animal);
+      const group = historicalGroups.get(key) || [];
+      group.push(animal.id);
+      historicalGroups.set(key, group);
+    }
+
+    for (const animal of restoredAnimals) {
+      const group = historicalGroups.get(app.repositories.animalSessionCodeKey(animal));
+      const importedAnimal = await upsertAnimal(repository, resolvedClinicId, animal, group.filter((id) => id !== animal.id));
       importedAnimalsById[importedAnimal.id] = importedAnimal;
     }
 

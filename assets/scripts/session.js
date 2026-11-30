@@ -11,6 +11,16 @@
       return app.state.structs[side].slice();
     },
 
+    hasOvaryStructures() {
+      const { L, R } = app.state.structs;
+      return L.length > 0 || R.length > 0;
+    },
+
+    swapOvarySides() {
+      const { L, R } = app.state.structs;
+      app.state.structs = { L: R, R: L };
+    },
+
     removeStructureAt(side, position) {
       const list = app.state.structs[side];
 

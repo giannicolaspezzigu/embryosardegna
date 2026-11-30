@@ -17,9 +17,21 @@
     }
   }
 
+  const clAreaFormatter = new Intl.NumberFormat("it-IT", { maximumFractionDigits: 6, useGrouping: false });
+
+  function parseCLArea(value) {
+    const text = value.trim();
+
+    if (!text) {
+      return null;
+    }
+
+    return /^(?:\d+(?:[.,]\d+)?|[.,]\d+)$/.test(text) ? Number(text.replace(",", ".")) : NaN;
+  }
+
   app.canvas = {
     init() {
-      const { canvases, confirmClBtn, skipClBtn } = app.dom.refs;
+      const { canvases, clModal, clAreaForm, skipClBtn } = app.dom.refs;
 
       Object.keys(canvases).forEach((side) => {
         const canvas = canvases[side];
@@ -30,7 +42,15 @@
         canvas.addEventListener("drop", (event) => this.handleDrop(side, event));
       });
 
-      confirmClBtn.addEventListener("click", () => this.confirmCL());
+      clAreaForm.addEventListener("input", () => this.updateCLMeasurements());
+      clAreaForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        this.confirmCL();
+      });
+      clModal.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        this.closeCLModal();
+      });
       skipClBtn.addEventListener("click", () => this.skipCL());
 
       this.drawAll();
@@ -202,6 +222,7 @@
 
       app.ui.renderOvarySummary(side);
       app.ui.renderStats();
+      app.visitEditor.refreshOvarySwapButton();
     },
 
     handleSelection(side, event) {
@@ -249,9 +270,13 @@
       }
 
       if (app.state.selection.type === "cl") {
+        const { clModal, clSurfInput, clCavityAreaInput } = app.dom.refs;
         app.stateApi.setPendingCL({ side, x: position.x, y: position.y, source: "tap" });
-        app.dom.refs.clSurfInput.value = "";
-        app.dom.refs.clModal.classList.add("open");
+        clSurfInput.value = "";
+        clCavityAreaInput.value = "";
+        this.updateCLMeasurements();
+        clModal.showModal();
+        app.visitEditor.refreshOvarySwapButton();
         return;
       }
 
@@ -298,37 +323,51 @@
 
     closeCLModal() {
       app.stateApi.clearPendingCL();
-      app.dom.refs.clModal.classList.remove("open");
+      app.dom.refs.clModal.close();
+      app.visitEditor.refreshOvarySwapButton();
+    },
+
+    updateCLMeasurements() {
+      const { clSurfInput, clCavityAreaInput, clNetAreaOutput, clAreaError } = app.dom.refs;
+      const clSurf = parseCLArea(clSurfInput.value);
+      const clCavityAreaMm2 = parseCLArea(clCavityAreaInput.value);
+      const invalidTotal = clSurf !== null && !Number.isFinite(clSurf);
+      const invalidCavity = clCavityAreaMm2 !== null && !Number.isFinite(clCavityAreaMm2);
+      const cavityExceedsTotal = !invalidTotal && !invalidCavity &&
+        clSurf !== null && clCavityAreaMm2 !== null && clCavityAreaMm2 > clSurf;
+      const clNetAreaMm2 = app.domain.modelUtils.calculateNetLutealAreaMm2(clSurf, clCavityAreaMm2);
+      const invalidInput = invalidTotal ? clSurfInput : (invalidCavity || cavityExceedsTotal ? clCavityAreaInput : null);
+
+      clSurfInput.setAttribute("aria-invalid", String(invalidTotal));
+      clCavityAreaInput.setAttribute("aria-invalid", String(invalidCavity || cavityExceedsTotal));
+      clNetAreaOutput.value = clNetAreaMm2 === null ? "-" : clAreaFormatter.format(clNetAreaMm2);
+      clAreaError.textContent = invalidTotal || invalidCavity
+        ? "Inserisci una superficie valida, maggiore o uguale a zero."
+        : cavityExceedsTotal ? "La cavit\u00e0 non pu\u00f2 superare la superficie complessiva." : "";
+
+      return { clSurf, clCavityAreaMm2, clNetAreaMm2, invalidInput };
     },
 
     confirmCL() {
-      const pending = app.state.pendingCL;
-
-      if (!pending) {
+      if (!app.state.pendingCL) {
         return;
       }
 
-      const parsedSurface = parseFloat(app.dom.refs.clSurfInput.value);
-      const surface = Number.isNaN(parsedSurface) ? null : parsedSurface;
+      const { invalidInput, ...measurements } = this.updateCLMeasurements();
 
-      app.session.addStructure(pending.side, {
-        type: "cl",
-        clSurf: surface,
-        x: pending.x,
-        y: pending.y,
-        source: pending.source || "tap",
-      });
-      this.drawSide(pending.side);
-      markEditorDirty();
-      app.ui.addLog(pending.side, surface ? `CL ${surface}mm2` : "CL", "tap");
-      app.ui.toast(
-        `Corpo luteo${surface ? ` ${surface}mm2` : ""} -> Ovaio ${app.utils.shortSideLabel(pending.side)}`,
-        "gold"
-      );
-      this.closeCLModal();
+      if (invalidInput) {
+        invalidInput.focus();
+        return;
+      }
+
+      this.addPendingCL(measurements);
     },
 
     skipCL() {
+      this.addPendingCL();
+    },
+
+    addPendingCL({ clSurf = null, clCavityAreaMm2 = null, clNetAreaMm2 = null } = {}) {
       const pending = app.state.pendingCL;
 
       if (!pending) {
@@ -337,15 +376,19 @@
 
       app.session.addStructure(pending.side, {
         type: "cl",
-        clSurf: null,
+        clSurf,
+        clCavityAreaMm2,
+        clNetAreaMm2,
         x: pending.x,
         y: pending.y,
         source: pending.source || "tap",
       });
       this.drawSide(pending.side);
       markEditorDirty();
-      app.ui.addLog(pending.side, "CL (surf N/D)", "tap");
-      app.ui.toast(`Corpo luteo -> Ovaio ${app.utils.shortSideLabel(pending.side)}`, "gold");
+      const areaLabel = clNetAreaMm2 !== null ? `${clAreaFormatter.format(clNetAreaMm2)} mm\u00b2 netti`
+        : clSurf !== null ? `${clAreaFormatter.format(clSurf)} mm\u00b2` : "";
+      app.ui.addLog(pending.side, areaLabel ? `CL ${areaLabel}` : "CL", "tap");
+      app.ui.toast(`Corpo luteo${areaLabel ? ` ${areaLabel}` : ""} -> Ovaio ${app.utils.shortSideLabel(pending.side)}`, "gold");
       this.closeCLModal();
     },
   };

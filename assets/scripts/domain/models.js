@@ -12,6 +12,15 @@
     return new Date().toISOString();
   }
 
+  function calculateNetLutealAreaMm2(totalArea, cavityArea) {
+    if (!Number.isFinite(totalArea) || !Number.isFinite(cavityArea) || cavityArea < 0 || cavityArea > totalArea) {
+      return null;
+    }
+
+    // Round away floating-point noise at a finer resolution than the scan measurements.
+    return Number((totalArea - cavityArea).toFixed(6));
+  }
+
   const UNASSIGNED_SESSION_ID = "session_unassigned";
   const UNASSIGNED_SESSION_NAME = "Da assegnare";
 
@@ -243,6 +252,8 @@
       type: "follicle",
       sizeMm: null,
       clAreaMm2: null,
+      clCavityAreaMm2: null,
+      clNetAreaMm2: null,
       clDiameterMm: null,
       isCavitary: null,
       dopplerPerfusionScore: null,
@@ -322,6 +333,7 @@
   domain.modelUtils = {
     createId,
     nowIso,
+    calculateNetLutealAreaMm2,
     UNASSIGNED_SESSION_ID,
     UNASSIGNED_SESSION_NAME,
   };

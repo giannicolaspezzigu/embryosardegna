@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Embryo Sardegna - Follicular Dynamic Evaluation</title>
-<link rel="stylesheet" href="assets/styles/app.css">
+<link rel="icon" type="image/jpeg" href="assets/images/embryosardegna-logo.jpg">
+<link rel="stylesheet" href="assets/styles/app.css?v=1.5">
 </head>
 <body data-theme="dark">
 <script>
@@ -72,7 +73,7 @@
           <span class="clinic-switcher-label">Clinica</span>
           <select class="clinic-switcher-select" id="clinicSelect" aria-label="Clinica attiva"></select>
         </div>
-        <button class="version-info-btn" id="versionInfoBtn" type="button" title="Version information">v1.45</button>
+        <button class="version-info-btn" id="versionInfoBtn" type="button" title="Version information">v1.5</button>
         <button class="header-logout-btn" id="logoutBtn" type="button">Esci</button>
       </div>
       <div class="header-status">
@@ -152,6 +153,7 @@
             <div class="card-title">Dettaglio Ecografia</div>
             <div class="workspace-subheading" id="selectedVisitHeading">Nessuna ecografia selezionata</div>
           </div>
+          <button class="clr-btn card-header-toggle-btn" id="editSelectedVisitBtn" type="button" hidden>Modifica visita</button>
         </div>
         <div class="card-body">
           <div class="entity-meta" id="selectedVisitMeta">Seleziona una visita per visualizzare il dettaglio completo.</div>
@@ -168,7 +170,6 @@
         </div>
         <div class="scan-section-actions">
           <button class="clr-btn" id="newVisitFromScratchBtn" type="button">Nuova visita</button>
-          <button class="clr-btn" id="importSelectedVisitBtn" type="button">Importa visita selezionata</button>
         </div>
       </div>
 
@@ -314,6 +315,12 @@
             </div>
             <button class="clr-btn" id="clearSelectionBtn" type="button">&#x2715; Deseleziona</button>
           </div>
+        </div>
+
+        <div class="full ovary-actions">
+          <button class="clr-btn ovary-swap-btn" id="swapOvarySidesBtn" type="button" aria-controls="canvasL canvasR" title="Scambia tutti i rilievi tra i due ovai" disabled>
+            <span class="ovary-swap-icon" aria-hidden="true">&#x21C4;</span> Scambia SX/DX
+          </button>
         </div>
 
         <div class="card">
@@ -581,7 +588,7 @@
 
       <div class="editor-submit-bar">
         <button class="clr-btn" id="resetVisitEditorBtn" type="button">Reset editor</button>
-        <button class="primary-btn" id="saveVisitBtn" type="button">Salva visita</button>
+        <button class="primary-btn" id="saveVisitBtn" type="button">Salva nuova visita</button>
       </div>
     </section>
     </section>
@@ -816,6 +823,26 @@
   </main>
 </div>
 
+<dialog class="modal-box modal-box-wide confirmation-dialog" id="unsavedVisitDialog" aria-labelledby="unsavedVisitTitle" aria-describedby="unsavedVisitMessage">
+  <h3 id="unsavedVisitTitle">Ecografia non salvata</h3>
+  <p id="unsavedVisitMessage"></p>
+  <p class="unsaved-visit-status" id="unsavedVisitStatus" role="status"></p>
+  <form method="dialog" class="modal-btns confirmation-actions">
+    <button class="mb-skip" type="submit" value="stay" autofocus>Resta nella visita</button>
+    <button class="mb-skip" type="submit" value="discard">Scarta e continua</button>
+    <button class="mb-ok" id="saveAndLeaveVisitBtn" type="button">Salva nuova visita e continua</button>
+  </form>
+</dialog>
+
+<dialog class="modal-box modal-box-wide confirmation-dialog" id="actionDialog" aria-labelledby="actionDialogTitle" aria-describedby="actionDialogMessage">
+  <h3 id="actionDialogTitle"></h3>
+  <p id="actionDialogMessage"></p>
+  <form method="dialog" class="modal-btns confirmation-actions">
+    <button class="mb-skip" id="cancelActionBtn" type="submit" value="cancel" autofocus>Annulla</button>
+    <button class="mb-ok" id="confirmActionBtn" type="submit" value="proceed"></button>
+  </form>
+</dialog>
+
 <div class="modal-bg" id="sessionModal">
   <div class="modal-box modal-box-wide session-modal-box">
     <div class="session-modal-head">
@@ -925,17 +952,29 @@
   </div>
 </div>
 
-<div class="modal-bg" id="clModal">
-  <div class="modal-box">
-    <h3>&#x1F7E1; Corpo Luteo</h3>
-    <p>Superficie del CL in mm&sup2; (opzionale - lascia vuoto per omettere)</p>
-    <input type="number" id="clSurfInput" placeholder="es: 120 mm&sup2;" min="0" step="1">
+<dialog class="modal-box confirmation-dialog cl-area-dialog" id="clModal" aria-labelledby="clModalTitle" aria-describedby="clAreaHint">
+  <form id="clAreaForm">
+    <h3 id="clModalTitle">&#x1F7E1; Corpo luteo</h3>
+    <p id="clAreaHint">Entrambe le misure sono facoltative.</p>
+    <label class="form-field">
+      Superficie complessiva CL (mm&sup2;)
+      <input type="text" inputmode="decimal" id="clSurfInput" aria-describedby="clAreaError" autofocus>
+    </label>
+    <label class="form-field">
+      Superficie cavit&agrave; (mm&sup2;)
+      <input type="text" inputmode="decimal" id="clCavityAreaInput" aria-describedby="clAreaError">
+    </label>
+    <div class="cl-area-result">
+      <label for="clNetAreaOutput">Superficie luteinica netta (mm&sup2;)</label>
+      <output id="clNetAreaOutput" for="clSurfInput clCavityAreaInput">-</output>
+    </div>
+    <p class="cl-area-error" id="clAreaError" role="alert"></p>
     <div class="modal-btns">
-      <button class="mb-ok" id="confirmClBtn" type="button">&#x2713; Conferma</button>
+      <button class="mb-ok" id="confirmClBtn" type="submit">&#x2713; Conferma</button>
       <button class="mb-skip" id="skipClBtn" type="button">Salta</button>
     </div>
-  </div>
-</div>
+  </form>
+</dialog>
 
 <div class="modal-bg" id="attachmentModal">
   <div class="modal-box modal-box-attachment">
@@ -988,7 +1027,7 @@
     <div class="version-info-stack">
       <div class="version-info-row">
         <span>Version</span>
-        <strong id="versionInfoVersion">1.45</strong>
+        <strong id="versionInfoVersion">1.5</strong>
       </div>
       <div class="version-info-row">
         <span>Release year</span>
@@ -1008,39 +1047,39 @@
 
 <div id="toast"></div>
 
-<script src="assets/scripts/state.js"></script>
-<script src="assets/scripts/utils.js"></script>
-<script src="assets/scripts/platform.js"></script>
-<script src="assets/scripts/domain/enums.js"></script>
-<script src="assets/scripts/domain/models.js"></script>
-<script src="assets/scripts/domain/normalizers.js"></script>
-<script src="assets/scripts/repositories/runtimeConfig.js"></script>
+<script src="assets/scripts/state.js?v=1.5"></script>
+<script src="assets/scripts/utils.js?v=1.5"></script>
+<script src="assets/scripts/platform.js?v=1.5"></script>
+<script src="assets/scripts/domain/enums.js?v=1.5"></script>
+<script src="assets/scripts/domain/models.js?v=1.5"></script>
+<script src="assets/scripts/domain/normalizers.js?v=1.5"></script>
+<script src="assets/scripts/repositories/runtimeConfig.js?v=1.5"></script>
 <script src="https://www.gstatic.com/firebasejs/12.7.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.7.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore-compat.js"></script>
-<script src="assets/scripts/auth.js"></script>
-<script src="assets/scripts/repositories/contract.js"></script>
-<script src="assets/scripts/repositories/mockRepository.js"></script>
-<script src="assets/scripts/repositories/firestoreRepository.js"></script>
-<script src="assets/scripts/repositories/localPersistence.js"></script>
-<script src="assets/scripts/repositories/syncedRepository.js"></script>
-<script src="assets/scripts/repositories/bootstrap.js"></script>
-<script src="assets/scripts/dom.js"></script>
-<script src="assets/scripts/theme.js"></script>
-<script src="assets/scripts/session.js"></script>
-<script src="assets/scripts/ui.js"></script>
-<script src="assets/scripts/canvas.js"></script>
-<script src="assets/scripts/voice.js"></script>
+<script src="assets/scripts/auth.js?v=1.5"></script>
+<script src="assets/scripts/repositories/contract.js?v=1.5"></script>
+<script src="assets/scripts/repositories/mockRepository.js?v=1.5"></script>
+<script src="assets/scripts/repositories/firestoreRepository.js?v=1.5"></script>
+<script src="assets/scripts/repositories/localPersistence.js?v=1.5"></script>
+<script src="assets/scripts/repositories/syncedRepository.js?v=1.5"></script>
+<script src="assets/scripts/repositories/bootstrap.js?v=1.5"></script>
+<script src="assets/scripts/dom.js?v=1.5"></script>
+<script src="assets/scripts/theme.js?v=1.5"></script>
+<script src="assets/scripts/session.js?v=1.5"></script>
+<script src="assets/scripts/ui.js?v=1.5"></script>
+<script src="assets/scripts/canvas.js?v=1.5"></script>
+<script src="assets/scripts/voice.js?v=1.5"></script>
 <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
-<script src="assets/scripts/export.js"></script>
-<script src="assets/scripts/backup.js"></script>
-<script src="assets/scripts/navigation.js"></script>
-<script src="assets/scripts/attachmentViewer.js"></script>
-<script src="assets/scripts/workspace.js"></script>
-<script src="assets/scripts/managementView.js"></script>
-<script src="assets/scripts/analyticsView.js"></script>
-<script src="assets/scripts/visitEditor.js"></script>
-<script src="assets/scripts/app.js"></script>
+<script src="assets/scripts/export.js?v=1.5"></script>
+<script src="assets/scripts/backup.js?v=1.5"></script>
+<script src="assets/scripts/navigation.js?v=1.5"></script>
+<script src="assets/scripts/attachmentViewer.js?v=1.5"></script>
+<script src="assets/scripts/workspace.js?v=1.5"></script>
+<script src="assets/scripts/managementView.js?v=1.5"></script>
+<script src="assets/scripts/analyticsView.js?v=1.5"></script>
+<script src="assets/scripts/visitEditor.js?v=1.5"></script>
+<script src="assets/scripts/app.js?v=1.5"></script>
 </body>
 </html>

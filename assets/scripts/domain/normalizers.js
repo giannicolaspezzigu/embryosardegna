@@ -129,8 +129,12 @@
     output.type = normalizeEnum(output.type, domain.enums.structureType, template.type);
     output.sizeMm = normalizeNullableNumber(output.sizeMm);
     output.clAreaMm2 = normalizeNullableNumber(output.clAreaMm2);
+    const cavityArea = normalizeNullableNumber(output.clCavityAreaMm2);
+    output.clCavityAreaMm2 = output.type === "corpus_luteum" && Number.isFinite(cavityArea) && cavityArea >= 0 ? cavityArea : null;
+    output.clNetAreaMm2 = domain.modelUtils.calculateNetLutealAreaMm2(output.clAreaMm2, output.clCavityAreaMm2);
     output.clDiameterMm = normalizeNullableNumber(output.clDiameterMm);
-    output.isCavitary = output.isCavitary === null || typeof output.isCavitary === "boolean" ? output.isCavitary : null;
+    output.isCavitary = output.clCavityAreaMm2 !== null ? output.clCavityAreaMm2 > 0
+      : typeof output.isCavitary === "boolean" ? output.isCavitary : null;
     output.dopplerPerfusionScore = normalizeNullableNumber(output.dopplerPerfusionScore);
     output.clockHour = normalizeNullableNumber(output.clockHour);
     output.position = {

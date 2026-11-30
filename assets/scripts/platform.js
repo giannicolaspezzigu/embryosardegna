@@ -33,6 +33,7 @@
     }
 
     return {
+      persistent: false,
       getItem(key) {
         return Object.prototype.hasOwnProperty.call(memoryStore, key) ? memoryStore[key] : null;
       },

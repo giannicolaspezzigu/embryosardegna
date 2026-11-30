@@ -10,6 +10,7 @@
   const DEFAULT_POLL_INTERVAL_MS = 300000;
   const DEFAULT_SCHEDULE_DELAY_MS = 600;
   const FOREGROUND_SCHEDULE_DELAY_MS = 150;
+  const MANUAL_REVISION_CHECK_TIMEOUT_MS = 10000;
 
   function deepClone(value) {
     return app.domain.helpers.deepClone(value);
@@ -61,6 +62,32 @@
     return `${entityType}:${entityId}`;
   }
 
+  function isAnimalRegistration(entry) {
+    return entry.action === "upsert" && entry.entityType === "animal" && entry.registration === true;
+  }
+
+  function omitRegistrationDrafts(snapshot, draftIds) {
+    if (!draftIds.size) {
+      return snapshot;
+    }
+    return {
+      ...snapshot,
+      animals: snapshot.animals.filter((animal) => !draftIds.has(animal.id)),
+      visits: snapshot.visits.filter((visit) => !draftIds.has(visit.animalId)),
+      pregnancyChecks: snapshot.pregnancyChecks.filter((check) => !draftIds.has(check.animalId)),
+    };
+  }
+
+  function isRegistrationTombstone(tombstone, draftIds) {
+    return Boolean(tombstone && (draftIds.has(tombstone.animalId) ||
+      (tombstone.entityType === "animal" && draftIds.has(tombstone.entityId))));
+  }
+
+  function omitRegistrationTombstones(tombstones, draftIds) {
+    return draftIds.size ? Object.fromEntries(Object.entries(tombstones).filter(([, tombstone]) =>
+      !isRegistrationTombstone(tombstone, draftIds))) : tombstones;
+  }
+
   function createTombstone(entityType, entityId, options) {
     const settings = options || {};
     const deletedAt = settings.deletedAt || nowIso();
@@ -72,6 +99,7 @@
       clinicId: settings.clinicId || "clinic_main",
       animalId: settings.animalId || null,
       visitId: settings.visitId || null,
+      ...(settings.sessionId ? { sessionId: settings.sessionId } : {}),
       deletedAt,
       updatedAt: deletedAt,
       updatedBy: settings.updatedBy || "system",
@@ -151,6 +179,13 @@
 
       if (left.kind !== right.kind) {
         return left.kind === "tombstone" ? -1 : 1;
+      }
+
+      // Retry the complete visit if its first write reached the server without all its relations.
+      if (left.kind === "record" && localRecord && remoteRecord && localRecord.visitAt &&
+          localRecord.animalId === remoteRecord.animalId && localRecord.deviceId &&
+          localRecord.deviceId === remoteRecord.deviceId && localRecord.syncStatus === STATUS_PENDING) {
+        return left.source === "local" ? -1 : 1;
       }
 
       if (left.source !== right.source) {
@@ -309,6 +344,8 @@
       deviceId: getOrCreateDeviceId(),
       queue: [],
       tombstones: {},
+      animalAliases: {},
+      registrationConflicts: {},
       lastSyncAt: null,
       lastError: null,
       lastRemoteRevision: null,
@@ -340,6 +377,8 @@
       deviceId: input.deviceId || base.deviceId,
       queue: Array.isArray(input.queue) ? input.queue.map((entry) => deepClone(entry)) : [],
       tombstones: input.tombstones ? deepClone(input.tombstones) : {},
+      animalAliases: input.animalAliases ? deepClone(input.animalAliases) : {},
+      registrationConflicts: input.registrationConflicts ? deepClone(input.registrationConflicts) : {},
       lastSyncAt: input.lastSyncAt || null,
       lastError: input.lastError || null,
       lastRemoteRevision: input.lastRemoteRevision || null,
@@ -402,6 +441,7 @@
   async function buildSnapshotFromRepository(repository, clinicId, options) {
     const settings = options || {};
     const onProgress = typeof settings.onProgress === "function" ? settings.onProgress : function () {};
+    const isInterrupted = settings.isInterrupted || (() => false);
     const snapshot = createEmptySnapshot(clinicId);
 
     if (!repository) {
@@ -411,14 +451,23 @@
 
     onProgress(50, "Lettura profilo clinica...");
     snapshot.clinic = await repository.getClinic(clinicId);
+    if (isInterrupted()) {
+      return null;
+    }
 
     onProgress(54, "Caricamento sessioni disponibili...");
     snapshot.sessions = await repository.listSessions(clinicId);
+    if (isInterrupted()) {
+      return null;
+    }
 
     onProgress(58, "Caricamento elenco animali...");
     snapshot.animals = await repository.listAnimals(clinicId);
 
     for (let index = 0; index < snapshot.animals.length; index += 1) {
+      if (isInterrupted()) {
+        return null;
+      }
       const animal = snapshot.animals[index];
       const progress = snapshot.animals.length ? 60 + Math.round(((index + 1) / snapshot.animals.length) * 12) : 72;
 
@@ -445,7 +494,7 @@
       snapshot.sessions.unshift(createUnassignedSessionRecord(clinicId));
     }
 
-    return snapshot;
+    return isInterrupted() ? null : snapshot;
   }
 
   function buildStoreFromSnapshot(snapshot, clinicId) {
@@ -578,9 +627,32 @@
     };
   }
 
+  function filterScopedAnimalDeletions(tombstones, ...snapshots) {
+    if (!Object.values(tombstones || {}).some((tombstone) => tombstone && tombstone.entityType === "animal" && tombstone.sessionId)) {
+      return tombstones;
+    }
+
+    const applicable = { ...tombstones };
+    function checkScope(animalId, record) {
+      const key = buildEntityKey("animal", animalId);
+      const tombstone = applicable[key];
+      if (tombstone && tombstone.sessionId && getRecordSessionId(record) !== tombstone.sessionId) {
+        delete applicable[key];
+      }
+    }
+
+    snapshots.forEach((snapshot) => {
+      (snapshot.animals || []).forEach((animal) => checkScope(animal.id, animal));
+      (snapshot.visits || []).forEach((visit) => checkScope(visit.animalId, visit));
+    });
+    return applicable;
+  }
+
   function mergeSnapshots(localSnapshot, remoteSnapshot, localTombstones, remoteTombstones, clinicId) {
     const mergedSessions = mergeRecordsByType("session", localSnapshot.sessions, remoteSnapshot.sessions, localTombstones, remoteTombstones);
-    const mergedAnimals = mergeRecordsByType("animal", localSnapshot.animals, remoteSnapshot.animals, localTombstones, remoteTombstones);
+    const mergedAnimals = mergeRecordsByType("animal", localSnapshot.animals, remoteSnapshot.animals,
+      filterScopedAnimalDeletions(localTombstones, localSnapshot, remoteSnapshot),
+      filterScopedAnimalDeletions(remoteTombstones, localSnapshot, remoteSnapshot));
     const mergedVisits = mergeRecordsByType("visit", localSnapshot.visits, remoteSnapshot.visits, localTombstones, remoteTombstones);
     const mergedPregnancyChecks = mergeRecordsByType(
       "pregnancyCheck",
@@ -657,8 +729,18 @@
     return JSON.stringify(left || null) !== JSON.stringify(right || null);
   }
 
+  function normalizeRecordForComparison(record) {
+    const normalized = normalizeSyncedRecord(record);
+    ["attachments", "events"].forEach((key) => {
+      if (Array.isArray(normalized[key])) {
+        normalized[key] = normalized[key].map(normalizeSyncedRecord).sort((a, b) => a.id.localeCompare(b.id));
+      }
+    });
+    return normalized;
+  }
+
   function recordsMatchAfterSync(left, right) {
-    return JSON.stringify(normalizeSyncedRecord(left || null)) === JSON.stringify(normalizeSyncedRecord(right || null));
+    return !hasDifferentRecord(normalizeRecordForComparison(left), normalizeRecordForComparison(right));
   }
 
   function getRecordSessionId(record) {
@@ -845,11 +927,20 @@
     this.dataListeners = [];
     this.syncTimer = null;
     this.syncTimerDueAt = 0;
+    this.syncTimerForced = false;
     this.localFlushTimer = null;
     this.localFlushTimerDueAt = 0;
     this.localFlushPromise = null;
+    this.flushingAnimalRegistrations = false;
+    this.registeringAnimals = new Set();
+    this.registrationNeedsPersistence = false;
     this.pullTimer = null;
     this.syncPromise = null;
+    this.manualRevisionCheck = null;
+    this.manualRevisionCheckError = null;
+    this.interruptRemoteSnapshotRead = null;
+    this.publishingClinicRevisions = new Set();
+    this.lastPublishedClinicRevision = null;
     this.autoSyncBound = false;
     this.remoteMarkerUnsubscribe = null;
     this.remoteMarkerListening = false;
@@ -916,7 +1007,7 @@
       this.scheduleSync("bootstrap", {
         delayMs: DEFAULT_SCHEDULE_DELAY_MS,
         silent: true,
-        force: true,
+        force: !this.syncMeta.lastSyncAt,
       });
     }
 
@@ -928,12 +1019,17 @@
   };
 
   SyncedEmbryoRepository.prototype.getSyncState = function () {
-    const pendingCount = this.syncMeta.queue.length + countDerivedRefreshTargets(this.syncMeta.pendingDerivedRefresh);
+    const pendingRecords = this.syncMeta.queue.length;
+    const pendingCount = pendingRecords + countDerivedRefreshTargets(this.syncMeta.pendingDerivedRefresh);
+    const registrationConflict = Object.values(this.syncMeta.registrationConflicts)[0] || null;
+    const lastError = this.syncMeta.lastError || this.manualRevisionCheckError || registrationConflict;
+    const confirming = this.publishingClinicRevisions.size > 0;
+    const syncing = this.syncMeta.syncing || confirming || Boolean(this.manualRevisionCheck);
     let state = "synced";
 
-    if (this.syncMeta.syncing) {
+    if (syncing) {
       state = "syncing";
-    } else if (this.syncMeta.lastError) {
+    } else if (lastError) {
       state = "error";
     } else if (pendingCount > 0) {
       state = "pending";
@@ -944,10 +1040,14 @@
     return {
       state,
       pendingCount,
+      pendingRecords,
+      activity: confirming ? "confirming" : this.interruptRemoteSnapshotRead ? "refreshing"
+        : this.manualRevisionCheck ? "checking" : null,
       lastSyncAt: this.syncMeta.lastSyncAt,
-      lastError: this.syncMeta.lastError,
+      lastError,
+      registrationConflict,
       networkOnline: this.syncMeta.networkOnline,
-      syncing: this.syncMeta.syncing,
+      syncing,
       deviceId: this.syncMeta.deviceId,
     };
   };
@@ -1003,26 +1103,40 @@
     };
   };
 
-  SyncedEmbryoRepository.prototype.persistState = async function () {
+  SyncedEmbryoRepository.prototype.persistState = async function ({ required = false } = {}) {
     try {
       await this.stateStore.save({
         version: STATE_VERSION,
         store: deepClone(this.local.store),
         sync: deepClone(this.syncMeta),
-      });
+      }, { required });
     } catch (error) {
+      if (required) {
+        throw error;
+      }
       console.warn("Local synced repository state could not be persisted.", error);
     }
   };
 
-  SyncedEmbryoRepository.prototype.enqueue = function (action, entityType, entityId) {
+  SyncedEmbryoRepository.prototype.enqueue = function (action, entityType, entityId, { registration = false, restore = null } = {}) {
     const queueKey = buildEntityKey(entityType, entityId);
     const nextEntry = createQueueEntry(action, entityType, entityId);
+    if (action === "upsert" && entityType === "animal") {
+      const previous = this.syncMeta.queue.find((entry) => entry.entityId === entityId && entry.entityType === "animal");
+      if (restore || (previous && previous.restore)) {
+        nextEntry.restore = restore || previous.restore;
+      } else if (registration || (previous && isAnimalRegistration(previous))) {
+        nextEntry.registration = true;
+      }
+    }
 
     this.syncMeta.queue = this.syncMeta.queue.filter((entry) => {
       return buildEntityKey(entry.entityType, entry.entityId) !== queueKey;
     });
     this.syncMeta.queue.push(nextEntry);
+    if (entityType === "animal") {
+      delete this.syncMeta.registrationConflicts[entityId];
+    }
     this.syncMeta.lastError = null;
     this.emitSyncState();
   };
@@ -1037,6 +1151,9 @@
     }
 
     this.syncMeta.tombstones[tombstone.key] = deepClone(tombstone);
+    if (tombstone.entityType === "animal") {
+      delete this.syncMeta.registrationConflicts[tombstone.entityId];
+    }
     this.syncMeta.queue = this.syncMeta.queue.filter((entry) => {
       return buildEntityKey(entry.entityType, entry.entityId) !== tombstone.key;
     });
@@ -1044,14 +1161,17 @@
     this.emitSyncState();
   };
 
-  SyncedEmbryoRepository.prototype.shouldSkipPassiveSync = function (reason) {
+  SyncedEmbryoRepository.prototype.hasCurrentRemoteSnapshot = function (reason) {
     return (
       isPassiveSyncReason(reason) &&
       this.remoteMarkerListening &&
-      !this.hasQueuedLocalWork() &&
-      !this.syncMeta.lastError &&
+      Boolean(this.syncMeta.lastSyncAt) &&
       this.lastObservedRemoteRevision === this.syncMeta.lastRemoteRevision
     );
+  };
+
+  SyncedEmbryoRepository.prototype.shouldSkipPassiveSync = function (reason) {
+    return this.hasCurrentRemoteSnapshot(reason) && !this.hasQueuedLocalWork() && !this.syncMeta.lastError;
   };
 
   SyncedEmbryoRepository.prototype.scheduleSync = function () {
@@ -1066,6 +1186,8 @@
     }
 
     const nextDueAt = Date.now() + scheduleOptions.delayMs;
+    // Keep a required refresh even if a passive timer was already queued earlier.
+    this.syncTimerForced = this.syncTimerForced || scheduleOptions.force;
 
     if (this.syncTimer && this.syncTimerDueAt && this.syncTimerDueAt <= nextDueAt) {
       return;
@@ -1074,10 +1196,19 @@
     clearTimeout(this.syncTimer);
     this.syncTimerDueAt = nextDueAt;
     this.syncTimer = setTimeout(() => {
+      const force = this.syncTimerForced;
       this.syncTimer = null;
       this.syncTimerDueAt = 0;
+      this.syncTimerForced = false;
 
-      if (!scheduleOptions.force && this.shouldSkipPassiveSync(scheduleOptions.reason)) {
+      if (!force && this.shouldSkipPassiveSync(scheduleOptions.reason)) {
+        return;
+      }
+
+      if (!force && this.hasCurrentRemoteSnapshot(scheduleOptions.reason) && this.hasQueuedLocalWork()) {
+        this.flushQueuedLocalChanges({ reason: scheduleOptions.reason }).catch((error) => {
+          console.error(error);
+        });
         return;
       }
 
@@ -1126,7 +1257,8 @@
           return;
         }
 
-        if (marker.revision) {
+        if (marker.revision && !this.publishingClinicRevisions.has(marker.revision) &&
+            marker.revision !== this.lastPublishedClinicRevision) {
           const lastKnownRevision = this.syncMeta.lastRemoteRevision || this.lastObservedRemoteRevision;
           const isOwnRevision = marker.deviceId && marker.deviceId === this.syncMeta.deviceId;
           const isAlreadySynced = marker.revision === this.syncMeta.lastRemoteRevision;
@@ -1162,6 +1294,7 @@
     clearTimeout(this.syncTimer);
     this.syncTimer = null;
     this.syncTimerDueAt = 0;
+    this.syncTimerForced = false;
     clearTimeout(this.localFlushTimer);
     this.localFlushTimer = null;
     this.localFlushTimerDueAt = 0;
@@ -1212,6 +1345,7 @@
   };
 
   SyncedEmbryoRepository.prototype.touchLocalVisit = async function (clinicId, animalId, visitId) {
+    animalId = this.resolveAnimalId(clinicId, animalId);
     const currentVisit = await this.local.getVisit(clinicId, animalId, visitId);
     const visitPayload = this.markPendingRecord("visit", currentVisit);
 
@@ -1445,6 +1579,16 @@
     return true;
   };
 
+  SyncedEmbryoRepository.prototype.deleteRemoteAnimalForTombstone = async function (tombstone) {
+    const options = tombstone.sessionId ? { sessionId: tombstone.sessionId } : undefined;
+    if (options && typeof this.remote.deleteScopedAnimalRecord === "function") {
+      await this.remote.deleteScopedAnimalRecord(this.defaultClinicId, tombstone.entityId, options.sessionId);
+      this.addPendingDerivedRefresh({ sessionIds: [options.sessionId] });
+    } else {
+      await this.remote.deleteAnimal(this.defaultClinicId, tombstone.entityId, options);
+    }
+  };
+
   SyncedEmbryoRepository.prototype.pushQueuedDelete = async function (entry, localTombstone, remoteRecord, remoteTombstone) {
     const tombstoneTimestamp = getTombstoneUpdatedAt(localTombstone);
 
@@ -1456,12 +1600,29 @@
 
     let remoteChanged = false;
 
+    const scopedAnimalDelete = entry.entityType === "animal" && localTombstone.sessionId && remoteRecord;
+    if (scopedAnimalDelete) {
+      try {
+        await this.deleteRemoteAnimalForTombstone(localTombstone);
+        remoteChanged = true;
+      } catch (error) {
+        if (error.code === "animal-deletion-outside-session") {
+          return { conflict: true };
+        }
+        throw error;
+      }
+    } else if (!remoteRecord && entry.entityType === "animal" && localTombstone.sessionId &&
+        typeof this.remote.deleteScopedAnimalRecord === "function") {
+      // Recover the range update if the deletion completed before the queue entry was acknowledged.
+      this.addPendingDerivedRefresh({ sessionIds: [localTombstone.sessionId] });
+    }
+
     if (!remoteTombstone || getTombstoneUpdatedAt(remoteTombstone) < tombstoneTimestamp) {
       await this.remote.upsertSyncTombstone(this.defaultClinicId, localTombstone);
       remoteChanged = true;
     }
 
-    if (remoteRecord) {
+    if (remoteRecord && !scopedAnimalDelete) {
       if (entry.entityType === "session") {
         return {
           conflict: true,
@@ -1522,7 +1683,7 @@
     if (entry.entityType === "session") {
       await this.upsertRemoteSession(localRecord);
     } else if (entry.entityType === "animal") {
-      await this.upsertRemoteAnimal(localRecord);
+      await this.upsertRemoteAnimal(localRecord, entry.restore);
     } else if (entry.entityType === "visit") {
       upsertResult = await this.upsertRemoteVisit(localRecord, {
         previousRecord: remoteRecord,
@@ -1591,66 +1752,101 @@
       return this.localFlushPromise;
     }
 
-    if (!this.hasQueuedLocalWork()) {
+    const beforeFullSync = settings.beforeFullSync === true;
+    const hasRegistrations = this.hasAnimalRegistrationsToSync(beforeFullSync);
+    let resumeRemoteRefresh = false;
+    if (hasRegistrations && this.syncPromise && !beforeFullSync) {
+      if (!this.interruptRemoteSnapshotRead) {
+        return this.syncPromise.then(() => this.flushQueuedLocalChanges(settings));
+      }
+      // Only interrupt the read phase; remote writes must finish before changing animal IDs.
+      this.interruptRemoteSnapshotRead();
+      resumeRemoteRefresh = true;
+    }
+
+    if (!hasRegistrations && !this.hasQueuedLocalWork()) {
       this.emitSyncState();
       return this.getSyncState();
     }
 
+    this.flushingAnimalRegistrations = hasRegistrations;
     this.syncMeta.syncing = true;
     this.syncMeta.lastError = null;
+    this.manualRevisionCheckError = null;
     this.emitSyncState();
 
     this.localFlushPromise = (async () => {
       let remoteChanged = false;
       let needsFullSync = false;
-      const derivedRefresh = createDerivedRefreshTargets();
+      let adoptedRegistration = false;
 
       try {
-        const entries = this.syncMeta.queue.slice();
+        if (hasRegistrations) {
+          if (this.registrationNeedsPersistence) {
+            await this.persistState({ required: true });
+            this.registrationNeedsPersistence = false;
+          }
+          const registrations = await this.reconcileAnimalRegistrations(beforeFullSync);
+          remoteChanged = registrations.remoteChanged;
+          adoptedRegistration = registrations.adoptedRegistration;
+        }
+
+        const draftIds = this.getRegistrationDraftIds();
+        const entries = this.syncMeta.queue.filter((entry) => !this.isRegistrationDraftEntry(entry, draftIds));
 
         for (let index = 0; index < entries.length; index += 1) {
           const result = await this.pushQueueEntryToRemote(entries[index]);
           remoteChanged = remoteChanged || Boolean(result && result.remoteChanged);
           needsFullSync = needsFullSync || Boolean(result && result.conflict);
-          mergeDerivedRefreshTargets(derivedRefresh, result && result.derivedRefresh);
+          if (result && result.derivedRefresh) {
+            this.addPendingDerivedRefresh(result.derivedRefresh);
+          }
           this.emitSyncState();
         }
 
-        if (!needsFullSync && hasDerivedRefreshTargets(derivedRefresh)) {
-          this.addPendingDerivedRefresh(derivedRefresh);
-          await this.persistState();
-        }
-
         if (!needsFullSync && hasDerivedRefreshTargets(this.syncMeta.pendingDerivedRefresh)) {
+          await this.persistState();
           const derivedChanged = await this.flushPendingDerivedRefresh();
           remoteChanged = remoteChanged || derivedChanged;
           this.emitSyncState();
         }
 
         if (remoteChanged && typeof this.remote.touchClinicSyncMarker === "function") {
-          const marker = await this.remote.touchClinicSyncMarker(this.defaultClinicId, {
-            deviceId: this.syncMeta.deviceId,
-          });
+          const observedBeforeWrite = this.lastObservedRemoteRevision;
+          const alreadyCurrent = observedBeforeWrite === this.syncMeta.lastRemoteRevision;
+          const marker = await this.publishClinicSyncMarker();
 
-          if (marker && marker.syncRevision) {
+          if (marker && marker.syncRevision && this.lastObservedRemoteRevision === observedBeforeWrite) {
             this.lastObservedRemoteRevision = marker.syncRevision;
-            this.syncMeta.lastRemoteRevision = marker.syncRevision;
+            if (alreadyCurrent) {
+              this.syncMeta.lastRemoteRevision = marker.syncRevision;
+            }
           }
         }
 
         await this.persistState();
 
-        if (needsFullSync) {
+        if (needsFullSync && !beforeFullSync) {
           this.scheduleSync("conflict-reconcile", {
             delayMs: FOREGROUND_SCHEDULE_DELAY_MS,
             silent: false,
             force: true,
           });
-        } else if (this.hasQueuedLocalWork()) {
-          this.scheduleQueuedLocalChangesFlush({
-            reason: settings.reason || "local-change",
-            delayMs: FOREGROUND_SCHEDULE_DELAY_MS,
-          });
+        } else if (!needsFullSync && !beforeFullSync) {
+          if (adoptedRegistration || resumeRemoteRefresh) {
+            this.scheduleSync("registration-history", {
+              delayMs: FOREGROUND_SCHEDULE_DELAY_MS,
+              silent: true,
+              force: true,
+            });
+          }
+          if (this.hasAnimalRegistrationsToSync() ||
+              this.syncMeta.queue.some((entry) => !this.isRegistrationDraftEntry(entry, draftIds))) {
+            this.scheduleQueuedLocalChangesFlush({
+              reason: settings.reason || "local-change",
+              delayMs: FOREGROUND_SCHEDULE_DELAY_MS,
+            });
+          }
         }
 
         return this.getSyncState();
@@ -1660,6 +1856,7 @@
         this.emitSyncState();
         throw error;
       } finally {
+        this.flushingAnimalRegistrations = false;
         this.localFlushPromise = null;
 
         if (!this.syncPromise) {
@@ -1684,28 +1881,196 @@
     }
   };
 
-  SyncedEmbryoRepository.prototype.upsertRemoteAnimal = async function (animalRecord) {
+  SyncedEmbryoRepository.prototype.upsertRemoteAnimal = async function (animalRecord, restore) {
+    if (restore && restore.slot === repositories.animalSessionCodeKey(animalRecord)) {
+      return this.remote.restoreAnimalRecord(animalRecord, restore.peerIds);
+    }
     try {
       await this.remote.getAnimal(this.defaultClinicId, animalRecord.id);
-      await this.remote.updateAnimal(animalRecord.id, animalRecord, {
-        clinicId: this.defaultClinicId,
-      });
     } catch (error) {
-      await this.remote.createAnimal(animalRecord);
+      if (!/^Animal not found:/.test(error.message || "")) {
+        throw error;
+      }
+      return this.remote.createAnimal(animalRecord);
     }
+    return this.remote.updateAnimal(animalRecord.id, animalRecord, { clinicId: this.defaultClinicId });
+  };
+
+  SyncedEmbryoRepository.prototype.resolveAnimalId = function (clinicId, animalId) {
+    const aliases = this.syncMeta.animalAliases;
+    return (clinicId || this.defaultClinicId) === this.defaultClinicId && Object.prototype.hasOwnProperty.call(aliases, animalId)
+      ? aliases[animalId]
+      : animalId;
+  };
+
+  SyncedEmbryoRepository.prototype.getAnimalRegistrationConflict = function (animalId) {
+    return Object.prototype.hasOwnProperty.call(this.syncMeta.registrationConflicts, animalId)
+      ? this.syncMeta.registrationConflicts[animalId]
+      : null;
+  };
+
+  SyncedEmbryoRepository.prototype.hasAnimalRegistrationsToSync = function (retryConflicts = false) {
+    return typeof this.remote.registerAnimal === "function" &&
+      (this.registrationNeedsPersistence || this.syncMeta.queue.some((entry) =>
+        isAnimalRegistration(entry) && (retryConflicts || !this.syncMeta.registrationConflicts[entry.entityId])));
+  };
+
+  SyncedEmbryoRepository.prototype.getRegistrationDraftIds = function () {
+    return new Set(this.remote && typeof this.remote.registerAnimal === "function"
+      ? this.syncMeta.queue.filter(isAnimalRegistration).map((entry) => entry.entityId)
+      : []);
+  };
+
+  SyncedEmbryoRepository.prototype.isRegistrationDraftEntry = function (entry, draftIds) {
+    if (entry.entityType === "animal") {
+      return draftIds.has(entry.entityId);
+    }
+    if (!draftIds.size || (entry.entityType !== "visit" && entry.entityType !== "pregnancyCheck")) {
+      return false;
+    }
+    const record = this.getQueuedLocalRecord(entry) || this.syncMeta.tombstones[buildEntityKey(entry.entityType, entry.entityId)];
+    return Boolean(record && draftIds.has(record.animalId));
+  };
+
+  SyncedEmbryoRepository.prototype.assertAnimalNotRegistering = function (animalId) {
+    if (this.registeringAnimals.has(animalId)) {
+      throw new Error("Anagrafica in sincronizzazione: riprova tra poco. Le visite restano disponibili.");
+    }
+  };
+
+  SyncedEmbryoRepository.prototype.ensureRegistrationSession = async function (clinicNode, animal) {
+    const clinicId = this.defaultClinicId;
+    const sessionId = getRecordSessionId(animal);
+    try {
+      await this.remote.getSession(clinicId, sessionId);
+    } catch (error) {
+      if (!/^Session not found:/.test(error.message || "")) {
+        throw error;
+      }
+      const session = clinicNode.sessions[sessionId];
+      const pendingSession = this.syncMeta.queue.some((entry) =>
+        entry.entityType === "session" && entry.entityId === sessionId && entry.action === "upsert");
+      if (!pendingSession || !session || await this.getRemoteTombstone(buildEntityKey("session", sessionId))) {
+        throw repositories.animalIdentityConflict(animal, "sessione non piu disponibile sul server");
+      }
+      await this.upsertRemoteSession(normalizeSyncedRecord(session));
+    }
+  };
+
+  SyncedEmbryoRepository.prototype.adoptAnimalRegistration = function (clinicNode, source, canonical) {
+    repositories.assertCompatibleAnimalIdentity(source.record, canonical);
+    const canonicalNode = clinicNode.animals[canonical.id] || createAnimalNode(normalizeSyncedRecord(canonical));
+    repositories.assertCompatibleAnimalIdentity(source.record, canonicalNode.record);
+
+    if (Object.keys(source.visits).some((id) => Object.prototype.hasOwnProperty.call(canonicalNode.visits, id)) ||
+        Object.keys(source.pregnancyChecks).some((id) => Object.prototype.hasOwnProperty.call(canonicalNode.pregnancyChecks, id))) {
+      throw repositories.animalIdentityConflict(source.record, "identificativo visita o controllo gia presente; verifica necessaria");
+    }
+
+    Object.entries(source.visits).forEach(([id, visit]) => {
+      visit.record.animalId = canonical.id;
+      [...Object.values(visit.attachments), ...Object.values(visit.events)].forEach((record) => {
+        if (record.animalId === source.record.id) {
+          record.animalId = canonical.id;
+        }
+      });
+      canonicalNode.visits[id] = visit;
+    });
+    Object.entries(source.pregnancyChecks).forEach(([id, check]) => {
+      check.animalId = canonical.id;
+      canonicalNode.pregnancyChecks[id] = check;
+    });
+    clinicNode.animals[canonical.id] = canonicalNode;
+    delete clinicNode.animals[source.record.id];
+    this.syncMeta.animalAliases[source.record.id] = canonical.id;
+  };
+
+  SyncedEmbryoRepository.prototype.reconcileAnimalRegistrations = async function (retryConflicts) {
+    const entries = this.syncMeta.queue.filter((entry) =>
+      isAnimalRegistration(entry) && (retryConflicts || !this.syncMeta.registrationConflicts[entry.entityId]));
+    let remoteChanged = false;
+    let adoptedRegistration = false;
+
+    for (const entry of entries) {
+      if (!this.syncMeta.queue.includes(entry)) {
+        continue;
+      }
+      const clinicNode = getClinicNodeFromStore(this.local.store, this.defaultClinicId);
+      const source = clinicNode && clinicNode.animals[entry.entityId];
+      if (!source) {
+        this.removeQueueEntry(entry);
+        delete this.syncMeta.registrationConflicts[entry.entityId];
+        continue;
+      }
+
+      this.registeringAnimals.add(entry.entityId);
+      try {
+        await this.ensureRegistrationSession(clinicNode, source.record);
+        const result = await this.remote.registerAnimal(normalizeSyncedRecord(source.record));
+        remoteChanged = result.created || remoteChanged;
+        const changedOwner = result.animal.id !== entry.entityId;
+
+        if (changedOwner) {
+          if (this.syncMeta.queue.some((queued) =>
+            queued.entityType === "animal" && queued.action === "delete" && queued.entityId === result.animal.id)) {
+            throw repositories.animalIdentityConflict(source.record, "anagrafica corrispondente in attesa di eliminazione");
+          }
+          this.adoptAnimalRegistration(clinicNode, source, result.animal);
+          this.removeQueueEntry(entry);
+          adoptedRegistration = true;
+        } else {
+          delete entry.registration;
+        }
+
+        this.registrationNeedsPersistence = true;
+        if (changedOwner) {
+          this.emitDataChange({ reason: "animal-registration", animalAliases: { [entry.entityId]: result.animal.id } });
+        }
+
+        delete this.syncMeta.registrationConflicts[entry.entityId];
+        // Commit the new owner and the pending children together before sending any visit.
+        await this.persistState({ required: true });
+        this.registrationNeedsPersistence = false;
+      } catch (error) {
+        if (error.code !== "animal-identity-conflict") {
+          throw error;
+        }
+        this.syncMeta.registrationConflicts[entry.entityId] = error.message;
+      } finally {
+        this.registeringAnimals.delete(entry.entityId);
+      }
+    }
+
+    return { remoteChanged, adoptedRegistration };
   };
 
   SyncedEmbryoRepository.prototype.upsertRemoteVisit = async function (visitRecord, options) {
     const settings = options || {};
     const visitPayload = getVisitPayloadWithoutRelations(visitRecord);
+    visitPayload.syncStatus = STATUS_SYNCED;
     const derivedRefresh = createDerivedRefreshTargets();
     const canSaveLightweight = typeof this.remote.saveVisitRecord === "function";
+    const replaceRelations = settings.replaceRelations !== false;
+    const canSaveAtomically = replaceRelations && typeof this.remote.saveVisitWithRelations === "function";
 
-    if (canSaveLightweight) {
+    if (canSaveAtomically) {
+      await this.remote.saveVisitWithRelations(this.defaultClinicId, visitRecord.animalId, visitPayload, {
+        attachments: visitRecord.attachments,
+        events: visitRecord.events,
+        previousRecord: settings.previousRecord,
+      });
+    } else if (canSaveLightweight) {
       await this.remote.saveVisitRecord(this.defaultClinicId, visitRecord.animalId, visitPayload);
-      addDerivedRefreshForVisit(derivedRefresh, visitRecord, settings.previousRecord);
     } else {
       await this.remote.saveVisit(this.defaultClinicId, visitRecord.animalId, visitPayload);
+    }
+
+    if (canSaveAtomically || canSaveLightweight) {
+      addDerivedRefreshForVisit(derivedRefresh, visitRecord, settings.previousRecord);
+    }
+
+    if (!replaceRelations || canSaveAtomically) {
+      return { derivedRefresh };
     }
 
     if (typeof this.remote.replaceVisitAttachments === "function") {
@@ -1739,7 +2104,8 @@
     remoteSnapshot,
     mergedSnapshot,
     mergedTombstones,
-    remoteTombstones
+    remoteTombstones,
+    snapshotQueue
   ) {
     if (!this.remote) {
       return false;
@@ -1754,6 +2120,12 @@
     const mergedVisitMap = snapshotRecordMap(mergedSnapshot, "visits");
     const mergedPregnancyCheckMap = snapshotRecordMap(mergedSnapshot, "pregnancyChecks");
     const derivedRefresh = createDerivedRefreshTargets();
+    const queuedVisitIds = new Set(this.syncMeta.queue
+      .filter((entry) => snapshotQueue.has(entry.id) && entry.entityType === "visit" && entry.action === "upsert")
+      .map((entry) => entry.entityId));
+    const queuedAnimalRestores = new Map(this.syncMeta.queue
+      .filter((entry) => snapshotQueue.has(entry.id) && entry.entityType === "animal" && entry.restore)
+      .map((entry) => [entry.entityId, entry.restore]));
     let remoteChanged = false;
 
     const mergedTombstoneKeys = Object.keys(mergedTombstones || {});
@@ -1762,6 +2134,11 @@
       const tombstoneKey = mergedTombstoneKeys[index];
       const tombstone = mergedTombstones[tombstoneKey];
       const remoteTombstone = remoteTombstones[tombstoneKey];
+
+      // Publish a scoped animal tombstone only after the remote deletion validates its session.
+      if (tombstone.entityType === "animal" && tombstone.sessionId && remoteAnimalMap[tombstone.entityId]) {
+        continue;
+      }
 
       if (!remoteTombstone || getTombstoneUpdatedAt(tombstone) > getTombstoneUpdatedAt(remoteTombstone)) {
         await this.remote.upsertSyncTombstone(this.defaultClinicId, tombstone);
@@ -1786,7 +2163,7 @@
       const remoteAnimal = remoteAnimalMap[animalRecord.id];
 
       if (!remoteAnimal || hasDifferentRecord(remoteAnimal, animalRecord)) {
-        await this.upsertRemoteAnimal(animalRecord);
+        await this.upsertRemoteAnimal(animalRecord, queuedAnimalRestores.get(animalRecord.id));
         remoteChanged = true;
       }
     }
@@ -1795,14 +2172,24 @@
     for (let index = 0; index < mergedVisits.length; index += 1) {
       const visitRecord = mergedVisits[index];
       const remoteVisit = remoteVisitMap[visitRecord.id];
+      const isQueued = queuedVisitIds.has(visitRecord.id);
+      // A downloaded snapshot is not authoritative about relation deletions.
+      const replaceRelations = !remoteVisit || isQueued;
+      const hasVisitChange = replaceRelations
+        ? !recordsMatchAfterSync(remoteVisit, visitRecord)
+        : !recordsMatchAfterSync(getVisitPayloadWithoutRelations(remoteVisit), getVisitPayloadWithoutRelations(visitRecord));
 
-      if (!remoteVisit || hasDifferentRecord(remoteVisit, visitRecord)) {
+      if (hasVisitChange) {
         const result = await this.upsertRemoteVisit(visitRecord, {
           previousRecord: remoteVisit,
+          replaceRelations,
         });
 
         mergeDerivedRefreshTargets(derivedRefresh, result && result.derivedRefresh);
         remoteChanged = true;
+      } else if (isQueued && typeof this.remote.saveVisitRecord === "function") {
+        // The primary write may already have succeeded before a previous sync was interrupted.
+        addDerivedRefreshForVisit(derivedRefresh, visitRecord, remoteVisit);
       }
     }
 
@@ -1836,7 +2223,11 @@
       const tombstone = mergedTombstones[buildEntityKey("animal", animalId)];
 
       if (!mergedAnimalMap[animalId] && tombstone && getTombstoneUpdatedAt(tombstone) >= getRecordUpdatedAt(remoteAnimal)) {
-        await this.remote.deleteAnimal(this.defaultClinicId, animalId);
+        await this.deleteRemoteAnimalForTombstone(tombstone);
+        const remoteTombstone = remoteTombstones[tombstone.key];
+        if (tombstone.sessionId && (!remoteTombstone || getTombstoneUpdatedAt(tombstone) > getTombstoneUpdatedAt(remoteTombstone))) {
+          await this.remote.upsertSyncTombstone(this.defaultClinicId, tombstone);
+        }
         remoteChanged = true;
       }
     }
@@ -1860,11 +2251,60 @@
 
     if (hasDerivedRefreshTargets(derivedRefresh)) {
       this.addPendingDerivedRefresh(derivedRefresh);
-      await this.flushPendingDerivedRefresh();
-      remoteChanged = true;
+    }
+    if (hasDerivedRefreshTargets(this.syncMeta.pendingDerivedRefresh)) {
+      await this.persistState();
+      remoteChanged = (await this.flushPendingDerivedRefresh()) || remoteChanged;
     }
 
     return remoteChanged;
+  };
+
+  SyncedEmbryoRepository.prototype.publishClinicSyncMarker = async function () {
+    const syncRevision = app.domain.modelUtils.createId("syncrev");
+    this.publishingClinicRevisions.add(syncRevision);
+    this.emitSyncState();
+    try {
+      const marker = await this.remote.touchClinicSyncMarker(this.defaultClinicId, {
+        deviceId: this.syncMeta.deviceId,
+        syncRevision,
+      });
+      this.lastPublishedClinicRevision = (marker && marker.syncRevision) || syncRevision;
+      return marker;
+    } finally {
+      this.publishingClinicRevisions.delete(syncRevision);
+    }
+  };
+
+  SyncedEmbryoRepository.prototype.readRemoteSyncState = async function (onProgress, onReadTombstones) {
+    let interrupted = false;
+    const interruption = new Promise((resolve) => {
+      this.interruptRemoteSnapshotRead = () => {
+        interrupted = true;
+        resolve(null);
+      };
+    });
+    this.emitSyncState();
+
+    try {
+      const read = (async () => {
+        const snapshot = await buildSnapshotFromRepository(this.remote, this.defaultClinicId, {
+          onProgress,
+          isInterrupted: () => interrupted,
+        });
+        if (!snapshot || interrupted) {
+          return null;
+        }
+        if (onReadTombstones) {
+          onReadTombstones();
+        }
+        return { snapshot, tombstones: await this.loadRemoteTombstones() };
+      })();
+      // A Firestore request already sent may finish later, but its snapshot must not be applied.
+      return await Promise.race([read, interruption]);
+    } finally {
+      this.interruptRemoteSnapshotRead = null;
+    }
   };
 
   SyncedEmbryoRepository.prototype.runSync = async function () {
@@ -1879,53 +2319,62 @@
       return this.syncPromise;
     }
 
+    if (this.localFlushPromise && (this.flushingAnimalRegistrations || this.hasAnimalRegistrationsToSync(true))) {
+      return this.localFlushPromise.then(() => this.runSync(runOptions));
+    }
+
     const shouldSurfaceSync = !runOptions.silent || this.syncMeta.queue.length > 0;
 
     this.syncMeta.syncing = shouldSurfaceSync;
     this.syncMeta.lastError = null;
+    this.manualRevisionCheckError = null;
     this.emitSyncState();
 
     this.syncPromise = (async () => {
-      const syncStartedAt = nowIso();
-      const syncStartedAtMs = toTimestamp(syncStartedAt);
       const syncStartedRemoteRevision = this.syncMeta.lastRemoteRevision;
 
       try {
         reportBootSyncProgress(runOptions, 46, "Preparazione cache locale...");
 
-        const localSnapshot = buildSnapshotFromLocalStore(this.local.store, this.defaultClinicId);
-        const remoteSnapshot = await buildSnapshotFromRepository(this.remote, this.defaultClinicId, {
-          onProgress: (progress, message) => {
-            reportBootSyncProgress(runOptions, progress, message);
-          },
-        });
+        if (this.hasAnimalRegistrationsToSync(true)) {
+          // Send the queue before a potentially long clinic-wide refresh.
+          await this.flushQueuedLocalChanges({ beforeFullSync: true, reason: runOptions.reason });
+        }
+        const snapshotQueue = new Set(this.syncMeta.queue.map((entry) => entry.id));
+        const draftIds = this.getRegistrationDraftIds();
+        const localSnapshot = omitRegistrationDrafts(buildSnapshotFromLocalStore(this.local.store, this.defaultClinicId), draftIds);
+        const remoteState = await this.readRemoteSyncState(
+          (progress, message) => reportBootSyncProgress(runOptions, progress, message),
+          () => reportBootSyncProgress(runOptions, 74, "Lettura modifiche remote...")
+        );
+        if (!remoteState) {
+          return this.getSyncState();
+        }
+        const { snapshot: remoteSnapshot, tombstones: remoteTombstones } = remoteState;
         let observedRemoteRevision =
           (remoteSnapshot.clinic && remoteSnapshot.clinic.syncRevision) ||
           this.lastObservedRemoteRevision ||
           this.syncMeta.lastRemoteRevision ||
           null;
 
-        reportBootSyncProgress(runOptions, 74, "Lettura modifiche remote...");
-
-        const remoteTombstones = await this.loadRemoteTombstones();
         reportBootSyncProgress(runOptions, 78, "Unione dati locali e remoti...");
 
         const merged = mergeSnapshots(
           localSnapshot,
           remoteSnapshot,
-          this.syncMeta.tombstones,
+          omitRegistrationTombstones(this.syncMeta.tombstones, draftIds),
           remoteTombstones,
           this.defaultClinicId
         );
 
-        const remoteChanged = await this.applyMergedSnapshotToRemote(remoteSnapshot, merged.snapshot, merged.tombstones, remoteTombstones);
+        const remoteChanged = await this.applyMergedSnapshotToRemote(
+          remoteSnapshot, merged.snapshot, merged.tombstones, remoteTombstones, snapshotQueue
+        );
 
         if (remoteChanged && typeof this.remote.touchClinicSyncMarker === "function") {
           reportBootSyncProgress(runOptions, 82, "Aggiornamento archivio remoto...");
 
-          const marker = await this.remote.touchClinicSyncMarker(this.defaultClinicId, {
-            deviceId: this.syncMeta.deviceId,
-          });
+          const marker = await this.publishClinicSyncMarker();
 
           if (marker && marker.syncRevision) {
             this.lastObservedRemoteRevision = marker.syncRevision;
@@ -1933,31 +2382,46 @@
           }
         }
 
-        const authoritativeRemoteSnapshot = remoteChanged
-          ? await buildSnapshotFromRepository(this.remote, this.defaultClinicId, {
-              onProgress: (progress, message) => {
-                reportBootSyncProgress(runOptions, Math.max(84, progress), message);
-              },
-            })
-          : remoteSnapshot;
-        const authoritativeRemoteTombstones = remoteChanged ? await this.loadRemoteTombstones() : remoteTombstones;
-        const currentLocalSnapshot = buildSnapshotFromLocalStore(this.local.store, this.defaultClinicId);
+        if (remoteChanged && this.hasAnimalRegistrationsToSync()) {
+          await this.flushQueuedLocalChanges({ beforeFullSync: true, reason: runOptions.reason });
+        }
+        const authoritativeState = remoteChanged
+          ? await this.readRemoteSyncState((progress, message) =>
+              reportBootSyncProgress(runOptions, Math.max(84, progress), message))
+          : remoteState;
+        if (!authoritativeState) {
+          return this.getSyncState();
+        }
+        const { snapshot: authoritativeRemoteSnapshot, tombstones: authoritativeRemoteTombstones } = authoritativeState;
+        const remainingDraftIds = this.getRegistrationDraftIds();
+        const currentLocalSnapshot = omitRegistrationDrafts(buildSnapshotFromLocalStore(this.local.store, this.defaultClinicId), remainingDraftIds);
         const currentLocalTombstones = deepClone(this.syncMeta.tombstones);
         reportBootSyncProgress(runOptions, 88, "Preparazione cache aggiornata...");
 
         const finalMerged = mergeSnapshots(
           currentLocalSnapshot,
           authoritativeRemoteSnapshot,
-          currentLocalTombstones,
+          omitRegistrationTombstones(currentLocalTombstones, remainingDraftIds),
           authoritativeRemoteTombstones,
           this.defaultClinicId
         );
         const nextStore = buildStoreFromSnapshot(finalMerged.snapshot, this.defaultClinicId);
+        const currentClinic = getClinicNodeFromStore(this.local.store, this.defaultClinicId);
+        const nextClinic = getClinicNodeFromStore(nextStore, this.defaultClinicId);
+        remainingDraftIds.forEach((animalId) => {
+          if (currentClinic && currentClinic.animals[animalId]) {
+            nextClinic.animals[animalId] = currentClinic.animals[animalId];
+          }
+        });
+        Object.entries(currentLocalTombstones).forEach(([key, tombstone]) => {
+          if (isRegistrationTombstone(tombstone, remainingDraftIds)) {
+            finalMerged.tombstones[key] = tombstone;
+          }
+        });
         const dataChanged =
           hasDifferentRecord(this.local.store, nextStore) || hasDifferentRecord(this.syncMeta.tombstones, finalMerged.tombstones);
-        const remainingQueue = this.syncMeta.queue.filter((entry) => {
-          return toTimestamp(entry && entry.createdAt) > syncStartedAtMs;
-        });
+        const remainingQueue = this.syncMeta.queue.filter((entry) =>
+          !snapshotQueue.has(entry.id) || this.isRegistrationDraftEntry(entry, remainingDraftIds));
 
         this.local.store = nextStore;
         this.syncMeta.tombstones = finalMerged.tombstones;
@@ -1980,7 +2444,8 @@
 
         this.emitSyncState();
 
-        if (this.syncMeta.queue.length > 0) {
+        if (remainingQueue.some((entry) => !this.isRegistrationDraftEntry(entry, remainingDraftIds) ||
+          (isAnimalRegistration(entry) && !this.syncMeta.registrationConflicts[entry.entityId]))) {
           this.scheduleQueuedLocalChangesFlush({
             reason: "post-sync-retry",
             delayMs: FOREGROUND_SCHEDULE_DELAY_MS,
@@ -2005,9 +2470,63 @@
     return this.syncPromise;
   };
 
-  SyncedEmbryoRepository.prototype.syncNow = async function () {
+  SyncedEmbryoRepository.prototype.syncNow = async function ({ checkRevision = false } = {}) {
     await this.ready();
-    return this.runSync();
+    if (!checkRevision) {
+      return this.runSync();
+    }
+    if (this.manualRevisionCheck || this.syncPromise || this.localFlushPromise) {
+      await (this.manualRevisionCheck || this.syncPromise || this.localFlushPromise);
+      return this.getSyncState();
+    }
+
+    const knownRevision = this.syncMeta.lastRemoteRevision;
+    if (!this.remote || !this.syncMeta.networkOnline || !knownRevision || !this.syncMeta.lastSyncAt ||
+        this.syncMeta.queue.length || this.registrationNeedsPersistence || this.syncMeta.lastError ||
+        this.lastObservedRemoteRevision !== knownRevision || typeof this.remote.getClinicSyncRevision !== "function") {
+      await this.runSync();
+      return this.getSyncState();
+    }
+
+    this.manualRevisionCheckError = null;
+    this.manualRevisionCheck = (async () => {
+      let timeout;
+      let remoteRevision;
+      try {
+        const revisionRequest = Promise.resolve().then(() => this.remote.getClinicSyncRevision(this.defaultClinicId));
+        remoteRevision = await Promise.race([
+          revisionRequest,
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("Verifica Firestore scaduta. Riprova tra poco.")), MANUAL_REVISION_CHECK_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (error) {
+        this.manualRevisionCheckError = stringifyError(error);
+        throw error;
+      } finally {
+        clearTimeout(timeout);
+        this.manualRevisionCheck = null;
+        if (this.manualRevisionCheckError) {
+          this.emitSyncState();
+        }
+      }
+      if (this.syncPromise) {
+        await this.syncPromise;
+      } else if (remoteRevision !== knownRevision || this.syncMeta.lastRemoteRevision !== knownRevision ||
+          this.lastObservedRemoteRevision !== knownRevision || this.syncMeta.queue.length ||
+          this.registrationNeedsPersistence || this.syncMeta.lastError) {
+        await this.runSync();
+      } else if (this.localFlushPromise) {
+        await this.localFlushPromise;
+      } else if (hasDerivedRefreshTargets(this.syncMeta.pendingDerivedRefresh)) {
+        await this.flushQueuedLocalChanges({ reason: "manual" });
+      } else {
+        this.emitSyncState();
+      }
+      return this.getSyncState();
+    })();
+    this.emitSyncState();
+    return this.manualRevisionCheck;
   };
 
   SyncedEmbryoRepository.prototype.getClinic = async function (clinicId) {
@@ -2057,6 +2576,11 @@
     await this.ready();
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
+    const clinicNode = getClinicNodeFromStore(this.local.store, resolvedClinicId);
+    if (clinicNode && [...this.registeringAnimals].some((id) =>
+      clinicNode.animals[id] && getRecordSessionId(clinicNode.animals[id].record) === sessionId)) {
+      throw new Error("Registrazione animale in corso. Riprova tra poco.");
+    }
     const settings = options || {};
     const tombstones = this.collectSessionDeleteTombstones(resolvedClinicId, sessionId, Boolean(settings.deleteAnimals));
     const result = await this.local.deleteSession(resolvedClinicId, sessionId, settings);
@@ -2086,17 +2610,41 @@
     const animalPayload = this.markPendingRecord("animal", app.domain.helpers.mergeDeep(payload || {}, {
       clinicId: (payload && payload.clinicId) || this.defaultClinicId,
     }));
+    this.assertAnimalNotRegistering(animalPayload.id);
+    if (animalPayload.id && this.resolveAnimalId(animalPayload.clinicId, animalPayload.id) !== animalPayload.id) {
+      throw repositories.animalIdentityConflict(animalPayload, "anagrafica gia associata a un altro identificativo");
+    }
+    const clinicNode = getClinicNodeFromStore(this.local.store, animalPayload.clinicId);
+    const registration = !animalPayload.id || !clinicNode || !clinicNode.animals[animalPayload.id];
     const animal = await this.local.createAnimal(animalPayload);
 
     this.clearEntityTombstone("animal", animal.id);
-    this.enqueue("upsert", "animal", animal.id);
+    this.enqueue("upsert", "animal", animal.id, { registration });
     await this.persistState();
+    this.scheduleQueuedLocalChangesFlush();
+    return animal;
+  };
+
+  SyncedEmbryoRepository.prototype.restoreAnimalRecord = async function (payload, peerIds) {
+    await this.ready();
+    this.assertAnimalNotRegistering(payload.id);
+    if (this.resolveAnimalId(payload.clinicId, payload.id) !== payload.id) {
+      throw repositories.animalIdentityConflict(payload, "identificativo del backup gia associato a un altro animale");
+    }
+
+    const animal = await this.local.restoreAnimalRecord(this.markPendingRecord("animal", payload), peerIds);
+    this.clearEntityTombstone("animal", animal.id);
+    this.enqueue("upsert", "animal", animal.id, {
+      restore: { slot: repositories.animalSessionCodeKey(animal), peerIds },
+    });
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return animal;
   };
 
   SyncedEmbryoRepository.prototype.updateAnimal = async function (animalId, patch, options) {
     await this.ready();
+    this.assertAnimalNotRegistering(animalId);
 
     const nextPatch = this.markPendingRecord("animal", patch || {});
     const animal = await this.local.updateAnimal(animalId, nextPatch, options || { clinicId: this.defaultClinicId });
@@ -2113,6 +2661,7 @@
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
     const session = await this.local.getSession(resolvedClinicId, sessionId);
+    this.assertAnimalNotRegistering(animalId);
     const animal = await this.local.updateAnimal(
       animalId,
       this.markPendingRecord("animal", {
@@ -2130,18 +2679,23 @@
     return animal;
   };
 
-  SyncedEmbryoRepository.prototype.deleteAnimal = async function (clinicId, animalId) {
+  SyncedEmbryoRepository.prototype.deleteAnimal = async function (clinicId, animalId, options) {
     await this.ready();
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
     const animal = await this.local.getAnimal(resolvedClinicId, animalId);
+    this.assertAnimalNotRegistering(animalId);
+    if (this.getAnimalRegistrationConflict(animalId)) {
+      throw new Error("Risolvi prima il conflitto dell'anagrafica, per non eliminare dati dell'altro animale.");
+    }
     const tombstone = createTombstone("animal", animalId, {
       clinicId: resolvedClinicId,
+      sessionId: options && options.sessionId,
       updatedBy: animal.updatedBy || "demo_user",
       deviceId: this.syncMeta.deviceId,
     });
 
-    await this.local.deleteAnimal(resolvedClinicId, animalId);
+    await this.local.deleteAnimal(resolvedClinicId, animalId, options);
     this.storeTombstone(tombstone);
     this.enqueue("delete", "animal", animalId);
     await this.persistState();
@@ -2151,21 +2705,22 @@
 
   SyncedEmbryoRepository.prototype.getAnimal = async function (clinicId, animalId) {
     await this.ready();
-    return this.local.getAnimal(clinicId || this.defaultClinicId, animalId);
+    return this.local.getAnimal(clinicId || this.defaultClinicId, this.resolveAnimalId(clinicId, animalId));
   };
 
   SyncedEmbryoRepository.prototype.listAnimalVisits = async function (clinicId, animalId) {
     await this.ready();
-    return this.local.listAnimalVisits(clinicId || this.defaultClinicId, animalId);
+    return this.local.listAnimalVisits(clinicId || this.defaultClinicId, this.resolveAnimalId(clinicId, animalId));
   };
 
   SyncedEmbryoRepository.prototype.getVisit = async function (clinicId, animalId, visitId) {
     await this.ready();
-    return this.local.getVisit(clinicId || this.defaultClinicId, animalId, visitId);
+    return this.local.getVisit(clinicId || this.defaultClinicId, this.resolveAnimalId(clinicId, animalId), visitId);
   };
 
   SyncedEmbryoRepository.prototype.saveVisit = async function (clinicId, animalId, visitPayload) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const payload = this.markPendingRecord("visit", app.domain.helpers.mergeDeep(visitPayload || {}, {
       clinicId: clinicId || this.defaultClinicId,
@@ -2175,13 +2730,14 @@
 
     this.clearEntityTombstone("visit", visit.id);
     this.enqueue("upsert", "visit", visit.id);
-    await this.persistState();
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return visit;
   };
 
   SyncedEmbryoRepository.prototype.deleteVisit = async function (clinicId, animalId, visitId) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
     const visit = await this.local.getVisit(resolvedClinicId, animalId, visitId);
@@ -2203,11 +2759,12 @@
 
   SyncedEmbryoRepository.prototype.listPregnancyChecks = async function (clinicId, animalId) {
     await this.ready();
-    return this.local.listPregnancyChecks(clinicId || this.defaultClinicId, animalId);
+    return this.local.listPregnancyChecks(clinicId || this.defaultClinicId, this.resolveAnimalId(clinicId, animalId));
   };
 
   SyncedEmbryoRepository.prototype.savePregnancyCheck = async function (clinicId, animalId, payload) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const checkPayload = this.markPendingRecord("pregnancyCheck", app.domain.helpers.mergeDeep(payload || {}, {
       clinicId: clinicId || this.defaultClinicId,
@@ -2217,13 +2774,14 @@
 
     this.clearEntityTombstone("pregnancyCheck", check.id);
     this.enqueue("upsert", "pregnancyCheck", check.id);
-    await this.persistState();
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return check;
   };
 
   SyncedEmbryoRepository.prototype.saveVisitAttachment = async function (clinicId, animalId, visitId, payload) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const attachmentPayload = this.markPendingRecord("attachment", app.domain.helpers.mergeDeep(payload || {}, {
       clinicId: clinicId || this.defaultClinicId,
@@ -2233,13 +2791,14 @@
     const attachment = await this.local.saveVisitAttachment(clinicId || this.defaultClinicId, animalId, visitId, attachmentPayload);
 
     await this.touchLocalVisit(clinicId || this.defaultClinicId, animalId, visitId);
-    await this.persistState();
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return attachment;
   };
 
   SyncedEmbryoRepository.prototype.replaceVisitAttachments = async function (clinicId, animalId, visitId, payloads) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
     const nextPayloads = (payloads || []).map((payload) => {
@@ -2252,13 +2811,14 @@
     const attachments = await this.local.replaceVisitAttachments(resolvedClinicId, animalId, visitId, nextPayloads);
 
     await this.touchLocalVisit(resolvedClinicId, animalId, visitId);
-    await this.persistState();
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return attachments;
   };
 
   SyncedEmbryoRepository.prototype.saveProtocolEvent = async function (clinicId, animalId, visitId, payload) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
     const eventPayload = this.markPendingRecord("event", app.domain.helpers.mergeDeep(payload || {}, {
@@ -2269,13 +2829,14 @@
     const eventRecord = await this.local.saveProtocolEvent(resolvedClinicId, animalId, visitId, eventPayload);
 
     await this.touchLocalVisit(resolvedClinicId, animalId, visitId);
-    await this.persistState();
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return eventRecord;
   };
 
   SyncedEmbryoRepository.prototype.replaceProtocolEvents = async function (clinicId, animalId, visitId, payloads) {
     await this.ready();
+    animalId = this.resolveAnimalId(clinicId, animalId);
 
     const resolvedClinicId = clinicId || this.defaultClinicId;
     const nextPayloads = (payloads || []).map((payload) => {
@@ -2288,7 +2849,7 @@
     const events = await this.local.replaceProtocolEvents(resolvedClinicId, animalId, visitId, nextPayloads);
 
     await this.touchLocalVisit(resolvedClinicId, animalId, visitId);
-    await this.persistState();
+    await this.persistState({ required: true });
     this.scheduleQueuedLocalChangesFlush();
     return events;
   };

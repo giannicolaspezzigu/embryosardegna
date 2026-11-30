@@ -120,6 +120,34 @@
     const pendingCount = syncState && syncState.pendingCount ? syncState.pendingCount : 0;
 
     if (state === "syncing") {
+      if (pendingCount === 0 && syncState.activity === "checking") {
+        return {
+          label: "Verifica sync",
+          tone: "syncing",
+          title: "Controllo delle modifiche disponibili su Firestore",
+        };
+      }
+      if (pendingCount === 0 && syncState.activity === "confirming") {
+        return {
+          label: "Conferma sync",
+          tone: "syncing",
+          title: "Attesa della conferma Firestore per notificare gli altri dispositivi",
+        };
+      }
+      if (pendingCount === 0 && syncState.activity === "refreshing") {
+        return {
+          label: "Agg. archivio",
+          tone: "syncing",
+          title: "Lettura delle modifiche remote; nessuna modifica locale in coda",
+        };
+      }
+      if (pendingCount > 0 && syncState.pendingRecords === 0) {
+        return {
+          label: "Agg. riepiloghi",
+          tone: "syncing",
+          title: "Aggiornamento dei riepiloghi degli animali e delle date delle sessioni",
+        };
+      }
       return {
         label: pendingCount > 0 ? `Sync in corso (${pendingCount})` : "Sync in corso",
         tone: "syncing",
@@ -128,6 +156,13 @@
     }
 
     if (state === "pending") {
+      if (pendingCount > 0 && syncState.pendingRecords === 0) {
+        return {
+          label: `Riepiloghi (${pendingCount})`,
+          tone: "pending",
+          title: "Riepiloghi e date in attesa; nessuna visita in coda di invio",
+        };
+      }
       return {
         label: pendingCount > 0 ? `Da sync (${pendingCount})` : "Da sincronizzare",
         tone: "pending",
@@ -158,6 +193,8 @@
     };
   }
 
+  let actionDecisionPending = false;
+
   app.ui = {
     init() {
       this.syncBootLoadingFromStorage();
@@ -185,7 +222,7 @@
       }
 
       if (refs.versionInfoBtn && refs.versionInfoModal) {
-        const version = app.config.appVersion || "1.45";
+        const version = app.config.appVersion || "1.5";
         const vendor = app.config.appVendor || "Spez Technologies";
         const year = app.config.appCopyrightYear || "2026";
 
@@ -227,9 +264,13 @@
             return;
           }
 
-          app.data.repository.syncNow().catch((error) => {
+        app.data.repository.syncNow({ checkRevision: true }).then((state) => {
+          if (state && state.registrationConflict) {
+            this.toast(state.registrationConflict, "warn");
+          }
+        }).catch((error) => {
             console.error(error);
-            this.toast("Errore durante la sincronizzazione", "warn");
+          this.toast(error.code === "animal-identity-conflict" ? error.message : "Errore durante la sincronizzazione", "warn");
           });
         });
       }
@@ -256,6 +297,34 @@
 
     setDateBadge(date) {
       app.dom.refs.dateBadge.textContent = app.utils.formatDateBadge(date);
+    },
+
+    async confirmAction({ title, message, confirmLabel = "", danger = false }) {
+      const refs = app.dom.refs;
+      const dialog = refs.actionDialog;
+
+      if (actionDecisionPending) {
+        return false;
+      }
+
+      refs.actionDialogTitle.textContent = title;
+      refs.actionDialogMessage.textContent = message;
+      refs.cancelActionBtn.textContent = confirmLabel ? "Annulla" : "OK";
+      refs.cancelActionBtn.classList.toggle("mb-ok", !confirmLabel);
+      refs.cancelActionBtn.classList.toggle("mb-skip", Boolean(confirmLabel));
+      refs.confirmActionBtn.textContent = confirmLabel;
+      refs.confirmActionBtn.hidden = !confirmLabel;
+      refs.confirmActionBtn.classList.toggle("danger-confirm-btn", danger);
+      dialog.returnValue = "";
+      actionDecisionPending = true;
+
+      return new Promise((resolve) => {
+        dialog.addEventListener("close", () => {
+          actionDecisionPending = false;
+          resolve(dialog.returnValue === "proceed");
+        }, { once: true });
+        dialog.showModal();
+      });
     },
 
     buildTray() {

@@ -765,7 +765,33 @@ body.header-hidden header {
   scrollbar-width: thin;
 }
 
+.animal-list-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 6px;
+}
+
+.animal-remove-btn {
+  width: 40px;
+  height: 40px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.35rem;
+  cursor: pointer;
+}
+
+.animal-remove-btn:hover,
+.animal-remove-btn:focus-visible {
+  border-color: rgba(255, 107, 107, 0.5);
+  background: rgba(255, 107, 107, 0.12);
+  color: var(--text);
+}
+
 .animal-item {
+  min-width: 0;
   display: grid;
   gap: 6px;
   padding: 12px 14px;
@@ -800,6 +826,7 @@ body.header-hidden header {
 }
 
 .animal-item-code {
+  overflow-wrap: anywhere;
   font-size: 0.95rem;
   font-weight: 700;
   color: var(--text);
@@ -2155,6 +2182,39 @@ canvas.ov-canvas {
   box-shadow: var(--shadow-md);
 }
 
+.ovary-actions {
+  display: flex;
+  justify-content: center;
+}
+
+.ovary-swap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  border-radius: 8px;
+  letter-spacing: 0;
+}
+
+.ovary-swap-icon {
+  font-size: 1.1rem;
+  line-height: 1;
+}
+
+.ovary-swap-btn:not(:disabled):hover {
+  border-color: var(--accent2);
+  color: var(--accent2);
+}
+
+.ovary-swap-btn:disabled {
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: default;
+  opacity: 0.6;
+  transform: none;
+  box-shadow: none;
+}
+
 .uterus-params {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -2327,6 +2387,40 @@ canvas.ov-canvas {
 
 .modal-box-wide {
   width: 560px;
+}
+
+.confirmation-dialog {
+  margin: auto;
+  color: var(--text);
+}
+
+.confirmation-dialog::backdrop {
+  background: var(--modal-scrim);
+}
+
+.confirmation-dialog p {
+  overflow-wrap: anywhere;
+}
+
+.confirmation-dialog .unsaved-visit-status {
+  color: var(--gold);
+}
+
+.unsaved-visit-status:empty {
+  margin: 0;
+}
+
+.confirmation-actions {
+  flex-wrap: wrap;
+}
+
+.confirmation-actions button {
+  flex: 1 1 140px;
+}
+
+.confirmation-actions button:disabled {
+  cursor: wait;
+  opacity: 0.6;
 }
 
 .modal-box-attachment {
@@ -2733,7 +2827,8 @@ canvas.ov-canvas {
   line-height: 1.5;
 }
 
-.danger-confirm-btn {
+.danger-confirm-btn,
+.confirmation-dialog .danger-confirm-btn {
   background: linear-gradient(135deg, #ff6b6b, #ffb86b);
   color: #220b0b;
 }
@@ -2856,6 +2951,55 @@ canvas.ov-canvas {
 .form-field select {
   margin-bottom: 0;
   text-align: left;
+}
+
+.cl-area-dialog {
+  --cl-area-error-color: #ff9b9b;
+  width: 340px;
+  max-height: 92vh;
+  overflow-y: auto;
+}
+
+body[data-theme="light"] .cl-area-dialog {
+  --cl-area-error-color: #a92732;
+}
+
+.cl-area-dialog .form-field {
+  margin-bottom: 12px;
+  font-size: 0.75rem;
+}
+
+.cl-area-dialog .form-field input {
+  color: var(--text);
+}
+
+.cl-area-result {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: var(--text);
+  font-size: 0.76rem;
+}
+
+.cl-area-result output {
+  color: var(--accent);
+  font-family: "DM Mono", monospace;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.cl-area-dialog .cl-area-error {
+  color: var(--cl-area-error-color);
+}
+
+.cl-area-error:empty {
+  margin: 0;
+}
+
+.cl-area-dialog input[aria-invalid="true"] {
+  border-color: var(--cl-area-error-color);
 }
 
 #toast {

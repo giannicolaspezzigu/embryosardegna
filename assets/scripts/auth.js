@@ -684,6 +684,11 @@
           return;
         }
 
+        if (app.visitEditor && !(await app.visitEditor.confirmLeave())) {
+          clinicSelect.value = currentSession.clinicId;
+          return;
+        }
+
         clinicSelect.disabled = true;
         logoutButton.disabled = true;
 
@@ -715,6 +720,10 @@
     }
 
     logoutButton.addEventListener("click", async () => {
+      if (app.visitEditor && !(await app.visitEditor.confirmLeave())) {
+        return;
+      }
+
       logoutButton.disabled = true;
 
       try {

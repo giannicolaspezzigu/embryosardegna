@@ -45,6 +45,7 @@
   }
 
   const ACTIVE_SESSION_STORAGE_KEY = "embryosardegna.activeSessionId";
+  let pendingAnimalDeletionId = null;
 
   function getRecordSessionId(record) {
     return (record && record.sessionId) || app.domain.modelUtils.UNASSIGNED_SESSION_ID;
@@ -450,12 +451,15 @@
       '<div class="detail-structures">' +
       allStructures
         .map((structure) => {
-          const sizePart =
-            structure.sizeMm !== null
-              ? `${structure.sizeMm} mm`
-              : structure.clAreaMm2 !== null
-                ? `${structure.clAreaMm2} mm2`
-                : "-";
+          const areas = [
+            ["Totale", structure.clAreaMm2],
+            ["Cavit\u00e0", structure.clCavityAreaMm2],
+            ["Netta", structure.clNetAreaMm2],
+          ];
+          const sizePart = structure.type === "corpus_luteum"
+            ? areas.filter(([, area]) => area !== null && area !== undefined)
+                .map(([label, area]) => `${label} ${area} mm\u00b2`).join(" | ") || "-"
+            : structure.sizeMm !== null ? `${structure.sizeMm} mm` : "-";
           const clockPart = structure.clockHour ? `ore ${structure.clockHour}` : "posizione libera";
           const sidePart = structure.side === "R" ? "DX" : "SX";
 
@@ -647,8 +651,8 @@
       }
 
       if (app.data.repository && typeof app.data.repository.subscribeDataChange === "function") {
-        app.data.repository.subscribeDataChange(() => {
-          this.handleRepositoryDataChanged().catch((error) => {
+        app.data.repository.subscribeDataChange((change) => {
+          this.handleRepositoryDataChanged(change).catch((error) => {
             console.error(error);
           });
         });
@@ -713,13 +717,22 @@
       });
 
       refs.animalList.addEventListener("click", (event) => {
+        const remove = event.target.closest("[data-remove-animal-id]");
+        if (remove) {
+          this.deleteAnimalFromActiveSession(remove.dataset.removeAnimalId);
+          return;
+        }
+
         const item = event.target.closest("[data-animal-id]");
 
         if (!item) {
           return;
         }
 
-        this.selectAnimal(item.dataset.animalId);
+        this.selectAnimal(item.dataset.animalId).catch((error) => {
+          console.error(error);
+          app.ui.toast("Errore durante il caricamento dell'animale", "warn");
+        });
       });
 
       refs.recentVisitsList.addEventListener("click", (event) => {
@@ -758,6 +771,13 @@
 
         if (attachment && app.attachmentViewer) {
           app.attachmentViewer.open(attachment);
+        }
+      });
+
+      refs.editSelectedVisitBtn.addEventListener("click", () => {
+        const visit = app.state.workspace.selectedVisit;
+        if (visit) {
+          app.visitEditor.editVisit(visit.id);
         }
       });
     },
@@ -836,7 +856,12 @@
 
       if (!session) {
         app.ui.toast("Sessione non disponibile", "warn");
-        return;
+        return false;
+      }
+
+      const isChangingSession = session.id !== app.state.context.activeSessionId;
+      if (isChangingSession && !settings.leaveConfirmed && !(await app.visitEditor.confirmLeave())) {
+        return false;
       }
 
       app.state.context.activeSessionId = session.id;
@@ -851,11 +876,12 @@
         this.closeSessionModal();
       }
 
-      await this.refreshAnimals();
+      await this.refreshAnimals(undefined, { leaveConfirmed: isChangingSession });
 
       if (!settings.silent) {
         app.ui.toast(`Sessione caricata: ${session.name}`);
       }
+      return true;
     },
 
     openSessionModal() {
@@ -899,6 +925,10 @@
         return;
       }
 
+      if (!(await app.visitEditor.confirmLeave())) {
+        return;
+      }
+
       refs.createAndLoadSessionBtn.disabled = true;
 
       try {
@@ -910,7 +940,7 @@
 
         refs.newSessionNameInput.value = "";
         refs.newSessionCodeInput.value = "";
-        await this.activateSession(session.id);
+        await this.activateSession(session.id, { leaveConfirmed: true });
       } catch (error) {
         console.error(error);
         app.ui.toast("Errore durante la creazione della sessione", "warn");
@@ -919,9 +949,15 @@
       }
     },
 
-    async refreshAnimals(preferredAnimalId) {
-      const allAnimals = await app.data.repository.listAnimals(app.data.activeClinicId);
+    async refreshAnimals(preferredAnimalId, { leaveConfirmed = false } = {}) {
       const activeSessionId = app.state.context.activeSessionId;
+      const activeAnimalId = app.state.context.activeAnimalId;
+      const allAnimals = await app.data.repository.listAnimals(app.data.activeClinicId);
+
+      if (app.state.context.activeSessionId !== activeSessionId || app.state.context.activeAnimalId !== activeAnimalId) {
+        return;
+      }
+
       const animals = activeSessionId
         ? allAnimals.filter((animal) => getRecordSessionId(animal) === activeSessionId)
         : [];
@@ -935,22 +971,47 @@
       }
 
       if (!animals.length) {
-        this.clearSelectedAnimal();
-        notifySecondaryViews();
+        const hasSelectedAnimal = Boolean(app.state.context.activeAnimalId);
+        if (hasSelectedAnimal && !leaveConfirmed && !(await app.visitEditor.confirmLeave())) {
+          notifySecondaryViews();
+          return;
+        }
+        this.clearSelectedAnimal({ resetEditor: hasSelectedAnimal || leaveConfirmed });
         return;
       }
 
-      const candidateAnimalId = preferredAnimalId || app.state.context.activeAnimalId || null;
+      const requestedAnimalId = preferredAnimalId || app.state.context.activeAnimalId || null;
+      const repository = app.data.repository;
+      const candidateAnimalId = repository.resolveAnimalId
+        ? repository.resolveAnimalId(app.data.activeClinicId, requestedAnimalId)
+        : requestedAnimalId;
       const nextAnimalId =
         (candidateAnimalId && animals.some((animal) => animal.id === candidateAnimalId) ? candidateAnimalId : null) ||
         (animals[0] ? animals[0].id : null);
 
       if (nextAnimalId) {
-        await this.selectAnimal(nextAnimalId);
+        await this.selectAnimal(nextAnimalId, { leaveConfirmed });
       }
     },
 
-    async handleRepositoryDataChanged() {
+    async handleRepositoryDataChanged(change) {
+      const previousId = app.state.context.activeAnimalId;
+      const aliases = change && change.animalAliases;
+      if (aliases && Object.prototype.hasOwnProperty.call(aliases, previousId)) {
+        const animalId = aliases[previousId];
+        const workspace = app.state.workspace;
+        // This is the same animal, so a draft in the editor must stay open.
+        app.state.context.activeAnimalId = animalId;
+        if (workspace.selectedAnimal) {
+          workspace.selectedAnimal = { ...workspace.selectedAnimal, id: animalId };
+        }
+        workspace.visitsByAnimalId[animalId] = (workspace.visitsByAnimalId[previousId] || []).map((visit) => ({ ...visit, animalId }));
+        delete workspace.visitsByAnimalId[previousId];
+        if (workspace.selectedVisit) {
+          workspace.selectedVisit = { ...workspace.selectedVisit, animalId };
+        }
+      }
+
       await this.loadClinic();
       await this.loadSessions();
 
@@ -1018,10 +1079,13 @@
       refs.animalList.innerHTML = filteredAnimals
         .map((animal) => {
           const isActive = animal.id === app.state.context.activeAnimalId;
+          const registrationConflict = app.data.repository.getAnimalRegistrationConflict &&
+            app.data.repository.getAnimalRegistrationConflict(animal.id);
           const lastVisitText = animal.lastVisitAt ? app.utils.formatShortDateTime(animal.lastVisitAt) : "Nessuna visita";
           const statusText = animal.visitCount ? `${animal.visitCount} visite` : "0 visite";
 
           return (
+            '<div class="animal-list-entry">' +
             `<button class="animal-item${isActive ? " active" : ""}" type="button" data-animal-id="${escapeHtml(animal.id)}">` +
             '<div class="animal-item-head">' +
             `<span class="animal-item-code">${escapeHtml(animal.displayName || animal.animalCode)}</span>` +
@@ -1029,29 +1093,41 @@
             "</div>" +
             `<div class="animal-item-meta">${escapeHtml(animal.farmName || "Allevamento non indicato")} | ${escapeHtml(animal.breed || "Razza N/D")}</div>` +
             `<div class="animal-item-foot">${escapeHtml(formatRole(animal.reproductiveRole))} | ${escapeHtml(statusText)} | Ultima ${escapeHtml(lastVisitText)}</div>` +
-            "</button>"
+            (registrationConflict ? `<span class="mini-badge" title="${escapeHtml(registrationConflict)}">Da verificare</span>` : "") +
+            "</button>" +
+            `<button class="animal-remove-btn" type="button" data-remove-animal-id="${escapeHtml(animal.id)}" aria-label="Elimina ${escapeHtml(animal.animalCode)} da questa sessione" title="Elimina dalla sessione">&times;</button>` +
+            "</div>"
           );
         })
         .join("");
     },
 
-    async selectAnimal(animalId) {
+    async selectAnimal(animalId, { leaveConfirmed = false } = {}) {
+      if (this.isDeletingAnimal(animalId)) {
+        return;
+      }
+
       const previousAnimalId = app.state.context.activeAnimalId;
+      const sessionId = app.state.context.activeSessionId;
       const animal = await app.data.repository.getAnimal(app.data.activeClinicId, animalId);
       const visits = await app.data.repository.listAnimalVisits(app.data.activeClinicId, animalId);
+      const isCurrentSelection = () =>
+        app.state.context.activeAnimalId === previousAnimalId && app.state.context.activeSessionId === sessionId;
 
-      app.state.context.activeAnimalId = animalId;
-      app.state.workspace.selectedAnimal = animal;
-      app.state.workspace.visitsByAnimalId[animalId] = visits;
-
-      this.renderAnimalList();
-      this.renderSelectedAnimal(animal);
-      this.renderRecentVisits(visits);
-      this.renderVisitHistory(visits);
-      this.syncSelectedAnimalToEditor(animal);
-      if (previousAnimalId && previousAnimalId !== animalId && app.visitEditor && typeof app.visitEditor.resetEditor === "function") {
-        app.visitEditor.resetEditor();
+      if (!isCurrentSelection()) {
+        return;
       }
+
+      const isChangingAnimal = previousAnimalId !== animal.id;
+      if (isChangingAnimal && !leaveConfirmed && !(await app.visitEditor.confirmLeave())) {
+        return;
+      }
+
+      if (!isCurrentSelection()) {
+        return;
+      }
+
+      this.setSelectedAnimal(animal, visits, { resetEditor: isChangingAnimal || leaveConfirmed });
 
       if (!visits.length) {
         this.clearSelectedVisit();
@@ -1065,6 +1141,23 @@
 
       await this.selectVisit(nextVisitId);
       notifySecondaryViews();
+    },
+
+    setSelectedAnimal(animal, visits, { resetEditor = false } = {}) {
+      app.state.context.activeAnimalId = animal.id;
+      app.state.workspace.selectedAnimal = animal;
+      app.state.workspace.visitsByAnimalId[animal.id] = visits;
+
+      if (resetEditor) {
+        this.clearSelectedVisit();
+        app.visitEditor.resetEditor();
+      }
+
+      this.renderAnimalList();
+      this.renderSelectedAnimal(animal);
+      this.renderRecentVisits(visits);
+      this.renderVisitHistory(visits);
+      this.syncSelectedAnimalToEditor(animal);
     },
 
     renderSelectedAnimal(animal) {
@@ -1196,6 +1289,10 @@
 
       const visit = await app.data.repository.getVisit(app.data.activeClinicId, animalId, visitId);
 
+      if (app.state.context.activeAnimalId !== animalId) {
+        return;
+      }
+
       app.state.context.activeVisitId = visitId;
       app.state.workspace.selectedVisit = visit;
 
@@ -1207,12 +1304,13 @@
     },
 
     renderVisitDetail(visit) {
+      app.dom.refs.editSelectedVisitBtn.hidden = false;
       app.dom.refs.selectedVisitHeading.textContent = `${formatVisitPurpose(visit.visitPurpose)} | ${app.utils.formatShortDateTime(visit.visitAt)}`;
       app.dom.refs.selectedVisitMeta.textContent = `${visit.operatorName || "Operatore N/D"} | ${visit.summary.headline || "Dettaglio clinico disponibile sotto"}`;
       app.dom.refs.selectedVisitDetail.innerHTML = buildVisitDetailHtml(visit);
     },
 
-    clearSelectedAnimal() {
+    clearSelectedAnimal({ resetEditor = false } = {}) {
       app.state.context.activeAnimalId = null;
       app.state.workspace.selectedAnimal = null;
       this.syncSelectedAnimalToEditor(null);
@@ -1223,12 +1321,16 @@
       app.dom.refs.recentVisitsList.innerHTML = createEmptyState("Le ultime 3 ecografie appariranno qui.");
       app.dom.refs.visitHistoryList.innerHTML = createEmptyState("Lo storico completo apparira qui.");
       this.clearSelectedVisit();
+      if (resetEditor) {
+        app.visitEditor.resetEditor();
+      }
       notifySecondaryViews();
     },
 
     clearSelectedVisit() {
       app.state.context.activeVisitId = null;
       app.state.workspace.selectedVisit = null;
+      app.dom.refs.editSelectedVisitBtn.hidden = true;
       app.dom.refs.selectedVisitHeading.textContent = "Nessuna ecografia selezionata";
       app.dom.refs.selectedVisitMeta.textContent = "Seleziona una visita per visualizzare il dettaglio completo.";
       app.dom.refs.selectedVisitDetail.innerHTML = createEmptyState(
@@ -1300,8 +1402,95 @@
       app.dom.refs.animalModal.classList.remove("open");
     },
 
+    async assertUniqueAnimalCode(payload, currentAnimal) {
+      if (!currentAnimal || !app.repositories.sameAnimalSessionCode(payload, currentAnimal)) {
+        const animals = await app.data.repository.listAnimals(app.data.activeClinicId);
+        app.repositories.assertUniqueAnimalCode(animals, payload, currentAnimal);
+      }
+    },
+
+    showDuplicateAnimalWarning(payload) {
+      return app.ui.confirmAction({
+        title: "Animale gi\u00e0 presente",
+        message: `Il codice ${payload.animalCode} \u00e8 gi\u00e0 presente nella sessione "${getRecordSessionName(payload)}". Ogni codice pu\u00f2 comparire una sola volta nella stessa sessione.`,
+      });
+    },
+
+    isDeletingAnimal(animalId) {
+      return Boolean(animalId && pendingAnimalDeletionId === animalId);
+    },
+
+    async deleteAnimalFromActiveSession(animalId) {
+      const { activeSession } = app.state.workspace;
+      const { repository, activeClinicId: clinicId } = app.data;
+      if (!activeSession || pendingAnimalDeletionId) {
+        return;
+      }
+
+      const sessionId = activeSession.id;
+      pendingAnimalDeletionId = animalId;
+      let deleted = false;
+
+      try {
+        const animal = await repository.getAnimal(clinicId, animalId);
+        const visits = await repository.listAnimalVisits(clinicId, animalId);
+        app.repositories.assertAnimalDeletionScope(animal, visits, sessionId);
+
+        if (!(await app.ui.confirmAction({
+          title: "Elimina animale dalla sessione",
+          message: `L'animale ${animal.animalCode} e le sue visite nella sessione "${activeSession.name}" saranno eliminati definitivamente. Le altre sessioni non verranno modificate.`,
+          confirmLabel: "Elimina definitivamente",
+          danger: true,
+        }))) {
+          return;
+        }
+
+        if (app.state.context.activeAnimalId === animalId && !(await app.visitEditor.confirmLeave({ discardOnly: true }))) {
+          return;
+        }
+
+        if (app.data.activeClinicId !== clinicId || app.state.context.activeSessionId !== sessionId) {
+          return;
+        }
+
+        await repository.deleteAnimal(clinicId, animalId, { sessionId });
+        deleted = true;
+
+        const workspace = app.state.workspace;
+        workspace.allAnimals = workspace.allAnimals.filter((record) => record.id !== animalId);
+        workspace.animals = workspace.animals.filter((record) => record.id !== animalId);
+        delete workspace.visitsByAnimalId[animalId];
+        if (app.state.context.activeAnimalId === animalId) {
+          this.clearSelectedAnimal({ resetEditor: true });
+        }
+        this.renderAnimalList();
+
+        await this.loadSessions();
+        this.renderSessionControls();
+        this.renderCurrentSession();
+        await this.refreshAnimals();
+        app.ui.toast(`Animale ${animal.animalCode} eliminato dalla sessione`);
+      } catch (error) {
+        if (error.code === "animal-deletion-outside-session") {
+          await app.ui.confirmAction({
+            title: "Eliminazione non eseguita",
+            message: "Il record o alcune delle sue visite appartengono a un'altra sessione. Nessun dato \u00e8 stato eliminato.",
+          });
+          return;
+        }
+        console.error(error);
+        app.ui.toast(deleted ? "Animale eliminato. Impossibile aggiornare l'elenco." : "Errore durante l'eliminazione dell'animale", "warn");
+      } finally {
+        pendingAnimalDeletionId = null;
+      }
+    },
+
     async handleCreateAnimal() {
       const refs = app.dom.refs;
+      if (refs.saveAnimalBtn.disabled) {
+        return;
+      }
+
       const animalCode = refs.animalCodeInput.value.trim();
       const activeSession = app.state.workspace.activeSession;
 
@@ -1335,27 +1524,37 @@
       };
 
       refs.saveAnimalBtn.disabled = true;
-      refs.saveAnimalBtn.textContent = "Creazione...";
+      let createdAnimal = null;
 
       try {
-        const animal = await app.data.repository.createAnimal(payload);
+        await this.assertUniqueAnimalCode(payload);
+        if (!(await app.visitEditor.confirmLeave())) {
+          return;
+        }
 
-        app.state.context.activeAnimalId = animal.id;
-        app.state.context.activeVisitId = null;
-        app.state.workspace.selectedAnimal = animal;
-        app.state.workspace.selectedVisit = null;
-        app.state.workspace.visitsByAnimalId[animal.id] = [];
+        if (!refs.animalModal.classList.contains("open") || app.state.context.activeSessionId !== payload.sessionId) {
+          return;
+        }
+
+        refs.saveAnimalBtn.textContent = "Creazione...";
+        createdAnimal = await app.data.repository.createAnimal(payload);
+
+        if (app.state.context.activeSessionId === payload.sessionId) {
+          this.setSelectedAnimal(createdAnimal, [], { resetEditor: true });
+        }
 
         this.closeAnimalModal();
-        this.renderAnimalList();
-        this.renderSelectedAnimal(animal);
-        this.renderRecentVisits([]);
-        this.renderVisitHistory([]);
-        this.clearSelectedVisit();
-        this.syncSelectedAnimalToEditor(animal);
-
-        await this.refreshAnimals(animal.id);
-        app.ui.toast(`Animale ${animal.animalCode} creato`);
+        await this.refreshAnimals();
+        app.ui.toast(`Animale ${createdAnimal.animalCode} creato`);
+      } catch (error) {
+        if (error.code === "duplicate-animal-code") {
+          await this.showDuplicateAnimalWarning(payload);
+          return;
+        }
+        console.error(error);
+        app.ui.toast(createdAnimal
+          ? `Animale ${createdAnimal.animalCode} creato. Impossibile aggiornare l'elenco degli animali.`
+          : "Errore durante la creazione dell'animale", "warn");
       } finally {
         refs.saveAnimalBtn.disabled = false;
         refs.saveAnimalBtn.textContent = "Crea animale";

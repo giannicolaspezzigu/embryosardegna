@@ -80,6 +80,20 @@
       app.ui.setVoiceListeningState(false);
     },
 
+    cancel() {
+      const recognition = app.state.recognition;
+      if (!recognition) {
+        return;
+      }
+
+      recognition.onstart = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      this.stop();
+      recognition.abort();
+    },
+
     parse(rawText) {
       const text = normalizeVoiceText(rawText);
       const side = /sinistr|left/.test(text) ? "L" : /destr|right/.test(text) ? "R" : null;

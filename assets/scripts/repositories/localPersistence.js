@@ -19,6 +19,7 @@
     this.stateKey = settings.stateKey || DEFAULT_STATE_KEY;
     this.fallbackStorageKey = `${FALLBACK_STORAGE_PREFIX}${this.dbName}.${this.stateKey}`;
     this.openPromise = null;
+    this.lastWriteAt = 0;
   }
 
   LocalStateStore.prototype.hasIndexedDb = function () {
@@ -59,50 +60,51 @@
 
   LocalStateStore.prototype.load = async function () {
     const db = await this.open();
-
-    if (!db) {
-      return this.loadFromFallbackStorage();
-    }
-
-    return new Promise((resolve) => {
+    const indexedState = db ? await new Promise((resolve, reject) => {
       const transaction = db.transaction(this.storeName, "readonly");
       const store = transaction.objectStore(this.storeName);
       const request = store.get(this.stateKey);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error);
+    }).catch(() => null) : null;
 
-      request.onsuccess = () => {
-        resolve(request.result ? deepClone(request.result) : null);
-      };
-
-      request.onerror = () => {
-        resolve(this.loadFromFallbackStorage());
-      };
-    });
+    // A working IndexedDB can return an older copy after an offline fallback save.
+    const fallbackState = this.loadFromFallbackStorage();
+    const indexedWriteAt = (indexedState && indexedState.localWriteAt) || 0;
+    const fallbackWriteAt = (fallbackState && fallbackState.localWriteAt) || 0;
+    this.lastWriteAt = Math.max(this.lastWriteAt, indexedWriteAt, fallbackWriteAt);
+    const latest = !indexedState || fallbackWriteAt > indexedWriteAt ? fallbackState : indexedState;
+    return latest ? deepClone(latest) : null;
   };
 
-  LocalStateStore.prototype.save = async function (state) {
+  LocalStateStore.prototype.save = async function (state, { required = false } = {}) {
     const payload = deepClone(state);
+    this.lastWriteAt = Math.max(Date.now(), this.lastWriteAt + 1);
+    const checkpoint = { ...payload, localWriteAt: this.lastWriteAt };
     const db = await this.open();
 
-    if (!db) {
-      this.saveToFallbackStorage(payload);
-      return payload;
+    let indexedError = null;
+    if (db) {
+      try {
+        await new Promise((resolve, reject) => {
+          const transaction = db.transaction(this.storeName, "readwrite");
+          const store = transaction.objectStore(this.storeName);
+          store.put(checkpoint, this.stateKey);
+          transaction.oncomplete = resolve;
+          transaction.onabort = () => reject(transaction.error || new Error("IndexedDB save failed"));
+        });
+        // A normal mirror must not outrank newer unversioned writes from an older app.
+        this.saveToFallbackStorage(payload);
+        return checkpoint;
+      } catch (error) {
+        indexedError = error;
+      }
     }
 
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(this.storeName, "readwrite");
-      const store = transaction.objectStore(this.storeName);
-      const request = store.put(payload, this.stateKey);
-
-      request.onsuccess = () => {
-        this.saveToFallbackStorage(payload);
-        resolve(payload);
-      };
-
-      request.onerror = () => {
-        this.saveToFallbackStorage(payload);
-        reject(request.error || new Error("IndexedDB save failed"));
-      };
-    });
+    if (!this.saveToFallbackStorage(checkpoint, { verify: required }) && (required || indexedError)) {
+      throw indexedError || new Error("Salvataggio locale non disponibile.");
+    }
+    return checkpoint;
   };
 
   LocalStateStore.prototype.loadFromFallbackStorage = function () {
@@ -114,11 +116,17 @@
     }
   };
 
-  LocalStateStore.prototype.saveToFallbackStorage = function (state) {
+  LocalStateStore.prototype.saveToFallbackStorage = function (state, { verify = false } = {}) {
+    if (verify && app.platform.storage.persistent === false) {
+      return false;
+    }
+
     try {
-      app.platform.storage.setItem(this.fallbackStorageKey, JSON.stringify(state));
+      const serialized = JSON.stringify(state);
+      app.platform.storage.setItem(this.fallbackStorageKey, serialized);
+      return !verify || app.platform.storage.getItem(this.fallbackStorageKey) === serialized;
     } catch (error) {
-      // Fallback persistence is best-effort only.
+      return false;
     }
   };
 

@@ -1,6 +1,7 @@
 (function () {
   const app = (window.EmbryoApp = window.EmbryoApp || {});
   const repositories = (app.repositories = app.repositories || {});
+  const VISIT_READ_BATCH_SIZE = 12;
 
   function sortByDateDesc(items, fieldName) {
     return items.sort((left, right) => {
@@ -81,6 +82,25 @@
     for (let index = 0; index < snapshot.docs.length; index += 1) {
       await snapshot.docs[index].ref.delete();
     }
+  }
+
+  function normalizeVisitRecord(clinicId, animalId, payload) {
+    return app.domain.normalizers.visit(app.domain.helpers.mergeDeep(payload || {}, { clinicId, animalId }));
+  }
+
+  function addVisitRelationWrites(batch, collection, payloads, previous, normalize) {
+    const oldRecords = new Map((previous || []).map((record) => [record.id, record]));
+    for (const payload of payloads || []) {
+      const record = normalize({ ...payload, syncStatus: "synced" });
+      const old = oldRecords.get(record.id);
+      if (!old || JSON.stringify(record) !== JSON.stringify({ ...old, syncStatus: "synced" })) {
+        batch.set(collection.doc(record.id), record);
+      }
+      oldRecords.delete(record.id);
+    }
+
+    // Only remove relations seen in the previous revision, not newly arrived documents.
+    oldRecords.forEach((record, id) => batch.delete(collection.doc(id)));
   }
 
   function FirestoreEmbryoRepository(options) {
@@ -165,6 +185,13 @@
     await this.ready();
     await this.clinicRef(resolvedClinicId).set(marker, { merge: true });
     return clone(marker);
+  };
+
+  FirestoreEmbryoRepository.prototype.getClinicSyncRevision = async function (clinicId) {
+    await this.ready();
+    const snapshot = await this.clinicRef(clinicId).get({ source: "server" });
+    const revision = snapshot.exists && !snapshot.metadata.hasPendingWrites ? snapshot.data().syncRevision : null;
+    return typeof revision === "string" && revision ? revision : null;
   };
 
   FirestoreEmbryoRepository.prototype.subscribeClinicSyncMarker = function (clinicId, listener) {
@@ -276,7 +303,11 @@
     }
 
     const animalRecord = app.domain.normalizers.animal(animalSnapshot.data());
-    const visits = await this.listAnimalVisits(clinicId, animalId);
+    const visitsSnapshot = await this.visitsCollection(clinicId, animalId).get();
+    const visits = sortByDateDesc(
+      visitsSnapshot.docs.map((doc) => app.domain.normalizers.visit(doc.data())),
+      "visitAt"
+    );
     const latestVisit = visits[0] || null;
     const mergedAnimal = app.domain.helpers.mergeDeep(animalRecord, {
       visitCount: visits.length,
@@ -291,73 +322,67 @@
   };
 
   FirestoreEmbryoRepository.prototype.recomputeSessionDateRange = async function (clinicId, sessionId) {
-    const resolvedClinicId = clinicId || this.defaultClinicId;
     const resolvedSessionId = sessionId || app.domain.modelUtils.UNASSIGNED_SESSION_ID;
-    let session = null;
-
-    await this.ready();
-
-    if (resolvedSessionId === app.domain.modelUtils.UNASSIGNED_SESSION_ID) {
-      session = await this.ensureUnassignedSession(resolvedClinicId);
-    } else {
-      const sessionSnapshot = await this.sessionRef(resolvedClinicId, resolvedSessionId).get();
-
-      if (!sessionSnapshot.exists) {
-        return null;
-      }
-
-      session = app.domain.normalizers.session(sessionSnapshot.data());
-    }
-
-    const timestamps = [];
-    const animalSnapshot = await this.animalsCollection(resolvedClinicId).get();
-
-    for (let index = 0; index < animalSnapshot.docs.length; index += 1) {
-      const animal = app.domain.normalizers.animal(animalSnapshot.docs[index].data());
-      const visitsSnapshot = await this.visitsCollection(resolvedClinicId, animal.id).get();
-
-      visitsSnapshot.docs.forEach((visitDoc) => {
-        const visit = app.domain.normalizers.visit(visitDoc.data());
-
-        if (getRecordSessionId(visit) !== resolvedSessionId) {
-          return;
-        }
-
-        const timestamp = getVisitTimestamp(visit);
-
-        if (timestamp !== null) {
-          timestamps.push(timestamp);
-        }
-      });
-    }
-
-    timestamps.sort((left, right) => left - right);
-
-    const nextStartDate = timestamps.length ? new Date(timestamps[0]).toISOString() : null;
-    const nextEndDate = timestamps.length ? new Date(timestamps[timestamps.length - 1]).toISOString() : null;
-
-    if ((session.startDate || null) === nextStartDate && (session.endDate || null) === nextEndDate) {
-      return session;
-    }
-
-    const normalizedSession = app.domain.normalizers.session(
-      app.domain.helpers.mergeDeep(session, {
-        startDate: nextStartDate,
-        endDate: nextEndDate,
-        updatedAt: app.domain.modelUtils.nowIso(),
-      })
-    );
-
-    await this.sessionRef(resolvedClinicId, resolvedSessionId).set(normalizedSession);
-    return normalizedSession;
+    const [session] = await this.recomputeSessionsDateRange(clinicId, [resolvedSessionId]);
+    return session || null;
   };
 
   FirestoreEmbryoRepository.prototype.recomputeSessionsDateRange = async function (clinicId, sessionIds) {
+    const resolvedClinicId = clinicId || this.defaultClinicId;
     const uniqueSessionIds = Array.from(new Set((sessionIds || []).filter(Boolean)));
 
-    for (let index = 0; index < uniqueSessionIds.length; index += 1) {
-      await this.recomputeSessionDateRange(clinicId, uniqueSessionIds[index]);
+    if (!uniqueSessionIds.length) {
+      return [];
     }
+
+    await this.ready();
+    const sessions = await Promise.all(uniqueSessionIds.map(async (sessionId) => {
+      if (sessionId === app.domain.modelUtils.UNASSIGNED_SESSION_ID) {
+        return this.ensureUnassignedSession(resolvedClinicId);
+      }
+      const snapshot = await this.sessionRef(resolvedClinicId, sessionId).get();
+      return snapshot.exists ? app.domain.normalizers.session({ ...snapshot.data(), id: sessionId }) : null;
+    }));
+    const ranges = new Map(sessions.filter(Boolean).map((session) => [session.id, { start: null, end: null }]));
+
+    if (!ranges.size) {
+      return [];
+    }
+
+    // Visit history can belong to a different session from the animal's current one.
+    const animalSnapshot = await this.animalsCollection(resolvedClinicId).get();
+    for (let index = 0; index < animalSnapshot.docs.length; index += VISIT_READ_BATCH_SIZE) {
+      const snapshots = await Promise.all(animalSnapshot.docs.slice(index, index + VISIT_READ_BATCH_SIZE)
+        .map((doc) => this.visitsCollection(resolvedClinicId, doc.id).get()));
+
+      snapshots.forEach((snapshot) => {
+        snapshot.docs.forEach((visitDoc) => {
+          const visit = app.domain.normalizers.visit(visitDoc.data());
+          const range = ranges.get(getRecordSessionId(visit));
+          const timestamp = getVisitTimestamp(visit);
+
+          if (range && timestamp !== null) {
+            range.start = range.start === null ? timestamp : Math.min(range.start, timestamp);
+            range.end = range.end === null ? timestamp : Math.max(range.end, timestamp);
+          }
+        });
+      });
+    }
+
+    const results = [];
+    for (const session of sessions.filter(Boolean)) {
+      const range = ranges.get(session.id);
+      const startDate = range.start === null ? null : new Date(range.start).toISOString();
+      const endDate = range.end === null ? null : new Date(range.end).toISOString();
+      if ((session.startDate || null) === startDate && (session.endDate || null) === endDate) {
+        results.push(session);
+        continue;
+      }
+      const patch = { startDate, endDate, updatedAt: app.domain.modelUtils.nowIso() };
+      await this.sessionRef(resolvedClinicId, session.id).update(patch);
+      results.push({ ...session, ...patch });
+    }
+    return results;
   };
 
   FirestoreEmbryoRepository.prototype.recomputeAllSessionDateRanges = async function (clinicId) {
@@ -585,30 +610,132 @@
     });
   };
 
-  FirestoreEmbryoRepository.prototype.createAnimal = async function (payload) {
-    const normalizedAnimal = app.domain.normalizers.animal(payload);
+  FirestoreEmbryoRepository.prototype.animalIdentityRevisionRef = function (clinicId, sessionId) {
+    return this.clinicRef(clinicId).collection("animalIdentityRevisions").doc(sessionId);
+  };
+
+  FirestoreEmbryoRepository.prototype.listAnimalsInSessionFromServer = async function (clinicId, sessionId) {
+    const collection = this.animalsCollection(clinicId);
+    const query = sessionId === app.domain.modelUtils.UNASSIGNED_SESSION_ID
+      ? collection
+      : collection.where("sessionId", "==", sessionId);
+    const snapshot = await query.get({ source: "server" });
+    return snapshot.docs.map((doc) => app.domain.normalizers.animal(doc.data()))
+      .filter((animal) => animal.sessionId === sessionId);
+  };
+
+  FirestoreEmbryoRepository.prototype.registerAnimal = async function (payload) {
+    const animal = app.domain.normalizers.animal(payload);
+    const { clinicId, sessionId } = animal;
+    const animalRef = this.animalRef(clinicId, animal.id);
+    const revisionRef = this.animalIdentityRevisionRef(clinicId, sessionId);
 
     await this.ready();
-    await this.getClinic(normalizedAnimal.clinicId);
-    await this.animalRef(normalizedAnimal.clinicId, normalizedAnimal.id).set(normalizedAnimal);
+    await this.getClinic(clinicId);
+    return this.db.runTransaction(async (transaction) => {
+      // The revision makes competing registrations and moves retry the server-side lookup.
+      await transaction.get(revisionRef);
+      const own = await transaction.get(animalRef);
+      if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID) {
+        const session = await transaction.get(this.sessionRef(clinicId, sessionId));
+        if (!session.exists) {
+          throw repositories.animalIdentityConflict(animal, "sessione non piu disponibile sul server");
+        }
+      }
+      if (own.exists) {
+        repositories.assertCompatibleAnimalIdentity(animal, app.domain.normalizers.animal(own.data()));
+      }
 
-    return this.getAnimal(normalizedAnimal.clinicId, normalizedAnimal.id);
+      const animals = await this.listAnimalsInSessionFromServer(clinicId, sessionId);
+      const existing = repositories.findAnimalRegistration(animals, animal);
+      if (existing || own.exists) {
+        const winner = existing && existing.id !== animal.id
+          ? await transaction.get(this.animalRef(clinicId, existing.id))
+          : own;
+        if (!winner.exists) {
+          throw repositories.animalIdentityConflict(animal, "anagrafica modificata durante la registrazione; riprova la sincronizzazione");
+        }
+        const registered = app.domain.normalizers.animal(winner.data());
+        repositories.assertCompatibleAnimalIdentity(animal, registered);
+        return { animal: registered, created: false };
+      }
+
+      transaction.set(animalRef, animal);
+      transaction.set(revisionRef, { revision: app.domain.modelUtils.createId("identity") });
+      return { animal, created: true };
+    });
+  };
+
+  FirestoreEmbryoRepository.prototype.createAnimal = async function (payload) {
+    const animal = app.domain.normalizers.animal(payload);
+    const result = await this.registerAnimal(animal);
+    if (result.animal.id !== animal.id) {
+      repositories.assertUniqueAnimalCode([result.animal], animal);
+    }
+    return result.animal;
+  };
+
+  FirestoreEmbryoRepository.prototype.restoreAnimalRecord = async function (payload, peerIds) {
+    const animal = app.domain.normalizers.animal(payload);
+    const { clinicId, sessionId } = animal;
+    const ref = this.animalRef(clinicId, animal.id);
+    await this.ready();
+
+    return this.db.runTransaction(async (transaction) => {
+      const revision = this.animalIdentityRevisionRef(clinicId, sessionId);
+      await transaction.get(revision);
+      const own = await transaction.get(ref);
+      const previous = own.exists ? app.domain.normalizers.animal(own.data()) : null;
+      if (!previous || !repositories.sameAnimalSessionCode(previous, animal)) {
+        if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID) {
+          const session = await transaction.get(this.sessionRef(clinicId, sessionId));
+          if (!session.exists) {
+            throw repositories.animalIdentityConflict(animal, "sessione da ripristinare non presente sul server");
+          }
+        }
+        const animals = await this.listAnimalsInSessionFromServer(clinicId, sessionId);
+        repositories.assertRestorableAnimalCode(animals, animal, previous, peerIds);
+        transaction.set(revision, { revision: app.domain.modelUtils.createId("identity") });
+      }
+      transaction.set(ref, animal);
+      return animal;
+    });
   };
 
   FirestoreEmbryoRepository.prototype.updateAnimal = async function (animalId, patch, options) {
     const settings = options || {};
     const clinicId = settings.clinicId || this.defaultClinicId;
-    const existingAnimal = await this.getAnimal(clinicId, animalId);
-    const mergedAnimal = app.domain.helpers.mergeDeep(existingAnimal, patch || {});
+    const nextPatch = clone(patch || {});
 
-    if (patch && patch.sessionId && !patch.sessionName) {
-      const session = await this.getSession(clinicId, patch.sessionId);
-      mergedAnimal.sessionName = session.name;
+    if (nextPatch.sessionId && !nextPatch.sessionName) {
+      const session = await this.getSession(clinicId, nextPatch.sessionId);
+      nextPatch.sessionName = session.name;
     }
 
-    const normalizedAnimal = app.domain.normalizers.animal(mergedAnimal);
+    await this.ready();
+    const animalRef = this.animalRef(clinicId, animalId);
+    const { existingAnimal, normalizedAnimal } = await this.db.runTransaction(async (transaction) => {
+      const document = await transaction.get(animalRef);
+      if (!document.exists) {
+        throw new Error(`Animal not found: ${animalId}`);
+      }
+      const existingAnimal = app.domain.normalizers.animal(document.data());
+      const normalizedAnimal = app.domain.normalizers.animal(app.domain.helpers.mergeDeep(existingAnimal, nextPatch));
+      if (!repositories.sameAnimalSessionCode(existingAnimal, normalizedAnimal)) {
+        const sessionId = normalizedAnimal.sessionId;
+        const scopes = [...new Set([existingAnimal.sessionId, sessionId])];
+        const revisions = scopes.map((scope) => this.animalIdentityRevisionRef(clinicId, scope));
+        await Promise.all(revisions.map((ref) => transaction.get(ref)));
+        if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID || sessionId === existingAnimal.sessionId) {
+          const animals = await this.listAnimalsInSessionFromServer(clinicId, sessionId);
+          repositories.assertUniqueAnimalCode(animals, normalizedAnimal, existingAnimal);
+        }
+        revisions.forEach((ref) => transaction.set(ref, { revision: app.domain.modelUtils.createId("identity") }));
+      }
 
-    await this.animalRef(clinicId, animalId).set(normalizedAnimal);
+      transaction.set(animalRef, normalizedAnimal);
+      return { existingAnimal, normalizedAnimal };
+    });
 
     if (existingAnimal.sessionId !== normalizedAnimal.sessionId || existingAnimal.sessionName !== normalizedAnimal.sessionName) {
       await this.updateAnimalVisitsSession(clinicId, animalId, {
@@ -647,9 +774,14 @@
     return app.domain.normalizers.animal(snapshot.data());
   };
 
-  FirestoreEmbryoRepository.prototype.deleteAnimal = async function (clinicId, animalId) {
+  FirestoreEmbryoRepository.prototype.deleteAnimal = async function (clinicId, animalId, options) {
     const visits = await this.listAnimalVisits(clinicId, animalId);
     const pregnancyChecks = await this.listPregnancyChecks(clinicId, animalId);
+
+    if (options && options.sessionId) {
+      const animal = await this.getAnimal(clinicId, animalId);
+      repositories.assertAnimalDeletionScope(animal, visits, options.sessionId);
+    }
 
     for (let index = 0; index < visits.length; index += 1) {
       await this.deleteVisit(clinicId, animalId, visits[index].id);
@@ -661,6 +793,25 @@
 
     await this.animalRef(clinicId, animalId).delete();
     return true;
+  };
+
+  FirestoreEmbryoRepository.prototype.deleteScopedAnimalRecord = async function (clinicId, animalId, sessionId) {
+    if (!sessionId) {
+      throw new Error("Sessione richiesta per l'eliminazione dell'animale");
+    }
+    await this.ready();
+    const [animal, visitsSnapshot] = await Promise.all([
+      this.getAnimal(clinicId, animalId),
+      this.visitsCollection(clinicId, animalId).get(),
+    ]);
+    const visits = visitsSnapshot.docs.map((doc) => app.domain.normalizers.visit(doc.data()));
+    repositories.assertAnimalDeletionScope(animal, visits, sessionId);
+
+    for (const doc of visitsSnapshot.docs) {
+      await this.deleteVisitDocuments(clinicId, animalId, doc.id);
+    }
+    await deleteCollection(this.pregnancyChecksCollection(clinicId, animalId));
+    await this.animalRef(clinicId, animalId).delete();
   };
 
   FirestoreEmbryoRepository.prototype.listAnimalVisits = async function (clinicId, animalId) {
@@ -712,27 +863,43 @@
   };
 
   FirestoreEmbryoRepository.prototype.saveVisitRecord = async function (clinicId, animalId, visitPayload) {
-    const normalizedVisit = app.domain.normalizers.visit(
-      app.domain.helpers.mergeDeep(visitPayload || {}, {
-        clinicId,
-        animalId,
-      })
-    );
+    const normalizedVisit = normalizeVisitRecord(clinicId, animalId, visitPayload);
 
     await this.ready();
     await this.visitRef(clinicId, animalId, normalizedVisit.id).set(normalizedVisit);
     return clone(normalizedVisit);
   };
 
+  FirestoreEmbryoRepository.prototype.saveVisitWithRelations = async function (clinicId, animalId, visitPayload, options) {
+    const { attachments, events, previousRecord } = options;
+    const normalizers = app.domain.normalizers;
+    const visit = normalizeVisitRecord(clinicId, animalId, visitPayload);
+    await this.ready();
+
+    const batch = this.db.batch();
+    batch.set(this.visitRef(clinicId, animalId, visit.id), visit);
+    addVisitRelationWrites(batch, this.attachmentsCollection(clinicId, animalId, visit.id),
+      attachments, previousRecord && previousRecord.attachments, normalizers.attachment);
+    addVisitRelationWrites(batch, this.eventsCollection(clinicId, animalId, visit.id),
+      events, previousRecord && previousRecord.events, normalizers.protocolEvent);
+    await batch.commit();
+    return clone(visit);
+  };
+
+  FirestoreEmbryoRepository.prototype.deleteVisitDocuments = async function (clinicId, animalId, visitId) {
+    await Promise.all([
+      deleteCollection(this.attachmentsCollection(clinicId, animalId, visitId)),
+      deleteCollection(this.eventsCollection(clinicId, animalId, visitId)),
+    ]);
+    await this.visitRef(clinicId, animalId, visitId).delete();
+  };
+
   FirestoreEmbryoRepository.prototype.deleteVisit = async function (clinicId, animalId, visitId) {
     await this.ready();
-    const visitRef = this.visitRef(clinicId, animalId, visitId);
-    const visitSnapshot = await visitRef.get();
+    const visitSnapshot = await this.visitRef(clinicId, animalId, visitId).get();
     const deletedSessionId = visitSnapshot.exists ? getRecordSessionId(visitSnapshot.data()) : null;
 
-    await deleteCollection(this.attachmentsCollection(clinicId, animalId, visitId));
-    await deleteCollection(this.eventsCollection(clinicId, animalId, visitId));
-    await visitRef.delete();
+    await this.deleteVisitDocuments(clinicId, animalId, visitId);
     await this.recomputeAnimalRollup(clinicId, animalId);
 
     if (deletedSessionId) {

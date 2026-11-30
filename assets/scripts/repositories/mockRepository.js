@@ -901,10 +901,38 @@
     return result;
   };
 
+  MockEmbryoRepository.prototype.registerAnimal = async function (payload) {
+    const animal = app.domain.normalizers.animal(payload);
+    const animals = this.ensureClinicNode(animal.clinicId).animals;
+    const own = animals[animal.id];
+    if (own) {
+      repositories.assertCompatibleAnimalIdentity(animal, own.record);
+    }
+    const existing = repositories.findAnimalRegistration(Object.values(animals).map((node) => node.record), animal);
+    if (existing) {
+      repositories.assertCompatibleAnimalIdentity(animal, existing);
+      return { animal: app.domain.helpers.deepClone(existing), created: false };
+    }
+    this.upsertAnimalRecord(animal.clinicId, animal);
+    return { animal, created: true };
+  };
+
   MockEmbryoRepository.prototype.createAnimal = async function (payload) {
     const normalizedAnimal = app.domain.normalizers.animal(payload);
+    const animals = this.ensureClinicNode(normalizedAnimal.clinicId).animals;
+    const existing = animals[normalizedAnimal.id];
+    repositories.assertUniqueAnimalCode(Object.values(animals).map((node) => node.record), normalizedAnimal, existing && existing.record);
     this.upsertAnimalRecord(normalizedAnimal.clinicId, normalizedAnimal);
     return this.getAnimal(normalizedAnimal.clinicId, normalizedAnimal.id);
+  };
+
+  MockEmbryoRepository.prototype.restoreAnimalRecord = async function (payload, peerIds) {
+    const animal = app.domain.normalizers.animal(payload);
+    const animals = this.ensureClinicNode(animal.clinicId).animals;
+    repositories.assertRestorableAnimalCode(Object.values(animals).map((node) => node.record), animal,
+      animals[animal.id] && animals[animal.id].record, peerIds);
+    this.upsertAnimalRecord(animal.clinicId, animal);
+    return this.getAnimal(animal.clinicId, animal.id);
   };
 
   MockEmbryoRepository.prototype.updateAnimal = async function (animalId, patch, options) {
@@ -920,7 +948,12 @@
       mergedRecord.sessionName = session.name;
     }
 
-    animalNode.record = app.domain.normalizers.animal(mergedRecord);
+    const animal = app.domain.normalizers.animal(mergedRecord);
+    if (!repositories.sameAnimalSessionCode(animal, animalNode.record)) {
+      const animals = this.ensureClinicNode(clinicId).animals;
+      repositories.assertUniqueAnimalCode(Object.values(animals).map((node) => node.record), animal, animalNode.record);
+    }
+    animalNode.record = animal;
 
     if (existingSessionId !== animalNode.record.sessionId || existingSessionName !== animalNode.record.sessionName) {
       this.updateAnimalVisitsSession(clinicId, animalId, {
@@ -952,12 +985,17 @@
     return app.domain.helpers.deepClone(animalNode.record);
   };
 
-  MockEmbryoRepository.prototype.deleteAnimal = async function (clinicId, animalId) {
+  MockEmbryoRepository.prototype.deleteAnimal = async function (clinicId, animalId, options) {
     const clinicNode = this.ensureClinicNode(clinicId);
     const animalNode = clinicNode.animals[animalId];
 
     if (!animalNode) {
       throw new Error(`Animal not found: ${animalId}`);
+    }
+
+    if (options && options.sessionId) {
+      const visits = Object.values(animalNode.visits).map((node) => node.record);
+      repositories.assertAnimalDeletionScope(animalNode.record, visits, options.sessionId);
     }
 
     const affectedSessionIds = [getRecordSessionId(animalNode.record)];

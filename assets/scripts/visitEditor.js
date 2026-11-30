@@ -4,12 +4,14 @@
   const editorState = {
     attachmentDrafts: [],
     protocolEventDrafts: [],
-    mode: "new",
-    importedFromVisitId: null,
-    editingVisitId: null,
+    editingVisit: null,
+    pendingVisitId: null,
+    pendingPregnancyCheckId: null,
     dirty: false,
+    revision: 0,
     saving: false,
   };
+  let leaveDialogPending = false;
 
   function createEmptyDraftState(message) {
     return `<div class="empty-state">${message}</div>`;
@@ -179,65 +181,79 @@
     return "document";
   }
 
-  function setEditorMode(mode, visit) {
-    editorState.mode = mode;
-    editorState.importedFromVisitId = mode === "import" && visit ? visit.id : null;
-    editorState.editingVisitId = mode === "edit" && visit ? visit.id : null;
+  function setEditingVisit(visit) {
+    editorState.editingVisit = visit;
     updateSaveVisitButtonLabel();
-
-    if (mode === "import" && visit) {
-      app.dom.refs.editorModeBadge.textContent = `DA ${app.utils.formatShortDateTime(visit.visitAt)}`;
-      return;
-    }
-
-    if (mode === "edit" && visit) {
-      app.dom.refs.editorModeBadge.textContent = `MOD ${app.utils.formatShortDateTime(visit.visitAt)}`;
-      return;
-    }
-
-    app.dom.refs.editorModeBadge.textContent = "NUOVA";
+    app.dom.refs.editorModeBadge.textContent = visit ? `MOD ${app.utils.formatShortDateTime(visit.visitAt)}` : "NUOVA";
   }
 
   function getSaveVisitButtonLabel() {
     if (editorState.saving) {
-      return editorState.mode === "edit" && editorState.editingVisitId ? "Aggiornamento..." : "Salvataggio...";
+      return editorState.editingVisit ? "Aggiornamento..." : "Salvataggio...";
     }
 
-    if (editorState.mode === "edit" && editorState.editingVisitId) {
+    if (editorState.editingVisit) {
       return editorState.dirty ? "Aggiorna visita" : "Visita salvata";
     }
 
-    return "Salva visita";
+    return "Salva nuova visita";
   }
 
   function updateSaveVisitButtonLabel() {
     if (app.dom && app.dom.refs && app.dom.refs.saveVisitBtn) {
       app.dom.refs.saveVisitBtn.textContent = getSaveVisitButtonLabel();
       app.dom.refs.saveVisitBtn.disabled =
-        editorState.saving || (editorState.mode === "edit" && editorState.editingVisitId && !editorState.dirty);
+        editorState.saving || (Boolean(editorState.editingVisit) && !editorState.dirty);
     }
   }
 
+  function warnBeforeLeavingUnsaved(event) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+
   function setEditorDirty(dirty) {
-    editorState.dirty = Boolean(dirty);
+    const nextDirty = Boolean(dirty);
+    if (editorState.dirty !== nextDirty) {
+      if (nextDirty) {
+        window.addEventListener("beforeunload", warnBeforeLeavingUnsaved);
+      } else {
+        window.removeEventListener("beforeunload", warnBeforeLeavingUnsaved);
+      }
+      editorState.dirty = nextDirty;
+    }
     updateSaveVisitButtonLabel();
   }
 
   function markEditorDirty() {
+    editorState.revision += 1;
     setEditorDirty(true);
   }
 
-  function getCurrentEditingVisitForMode() {
-    const selectedVisit = app.state.workspace.selectedVisit;
+  function setLeaveDialogBusy(busy) {
+    app.dom.refs.unsavedVisitDialog.querySelectorAll("button").forEach((button) => {
+      button.disabled = busy;
+    });
+  }
 
-    if (selectedVisit && selectedVisit.id === editorState.editingVisitId) {
-      return selectedVisit;
+  function canSwapOvarySides() {
+    return !editorState.saving && !app.state.pendingCL && app.session.hasOvaryStructures();
+  }
+
+  function refreshOvarySwapButton() {
+    app.dom.refs.swapOvarySidesBtn.disabled = !canSwapOvarySides();
+  }
+
+  function swapOvarySides() {
+    if (!canSwapOvarySides()) {
+      return;
     }
 
-    return {
-      id: editorState.editingVisitId,
-      visitAt: app.utils.localDateTimeInputToIso(app.dom.refs.visitDatetimeInput.value),
-    };
+    app.session.swapOvarySides();
+    app.canvas.drawAll();
+    markEditorDirty();
+    app.ui.addLog("B", "Scambio rilievi SX/DX", "tap");
+    app.ui.toast("Rilievi scambiati tra SX e DX");
   }
 
   function buildStructures(side) {
@@ -245,14 +261,17 @@
 
     return app.session.getStructures(side).map((structure) => {
       const mappedType = mapEditorTypeToDomain(structure.type);
+      const isCL = mappedType === "corpus_luteum";
 
       return {
         side,
         type: mappedType,
         sizeMm: mappedType === "follicle" || mappedType === "cyst" ? Number(structure.size) : null,
-        clAreaMm2: mappedType === "corpus_luteum" && structure.clSurf !== undefined ? structure.clSurf : null,
+        clAreaMm2: isCL ? structure.clSurf ?? null : null,
+        clCavityAreaMm2: isCL ? structure.clCavityAreaMm2 ?? null : null,
+        clNetAreaMm2: isCL ? structure.clNetAreaMm2 ?? null : null,
         clDiameterMm: null,
-        isCavitary: null,
+        isCavitary: isCL ? structure.isCavitary ?? null : null,
         dopplerPerfusionScore: null,
         clockHour: inferClockHour(side, structure),
         position: {
@@ -411,6 +430,7 @@
   }
 
   function resetMeasurementState() {
+    app.voice.cancel();
     app.state.structs = { L: [], R: [] };
     app.stateApi.clearPendingCL();
     app.ui.resetUterusControls();
@@ -418,7 +438,7 @@
     app.ui.resetLog();
     app.ui.resetTranscript();
     app.dom.refs.annotationField.value = "";
-    app.dom.refs.clModal.classList.remove("open");
+    app.dom.refs.clModal.close();
     app.stateApi.selectFollicle(3, null);
     app.ui.refreshTray();
     app.canvas.drawAll();
@@ -489,6 +509,7 @@
     const draftLabel = label || file.name || getAttachmentTypeLabel(attachmentType);
 
     return {
+      id: app.domain.modelUtils.createId("att"),
       type: attachmentType,
       url,
       thumbnailUrl: attachmentType === "image" ? url : "",
@@ -511,6 +532,7 @@
     }
 
     return {
+      id: app.domain.modelUtils.createId("evt"),
       eventAt: app.utils.localDateTimeInputToIso(app.dom.refs.protocolEventAtInput.value),
       type,
       name: name || getEventTypeLabel(type),
@@ -572,7 +594,12 @@
 
   async function addAttachmentDraft(options) {
     const settings = options || {};
+    const drafts = editorState.attachmentDrafts;
     const draft = await createAttachmentDraftFromInputs();
+
+    if (drafts !== editorState.attachmentDrafts) {
+      return false;
+    }
 
     if (!draft) {
       if (!settings.silentIfEmpty) {
@@ -632,7 +659,11 @@
   function buildVisitPayload() {
     const selectedAnimal = app.state.workspace.selectedAnimal;
     const activeAnimalId = app.state.context.activeAnimalId || (selectedAnimal ? selectedAnimal.id : "");
-    const visitAt = app.utils.localDateTimeInputToIso(app.dom.refs.visitDatetimeInput.value);
+    const editingVisit = editorState.editingVisit;
+    const dateInput = app.dom.refs.visitDatetimeInput.value;
+    const visitAt = editingVisit && (!dateInput || dateInput === app.utils.toLocalDateTimeInputValue(editingVisit.visitAt))
+      ? editingVisit.visitAt
+      : app.utils.localDateTimeInputToIso(dateInput);
     const leftCounts = app.session.getCountsForSide("L");
     const rightCounts = app.session.getCountsForSide("R");
     const totalCounts = app.session.getTotalCounts();
@@ -651,8 +682,8 @@
     const payload = {
       clinicId: app.data.activeClinicId,
       animalId: activeAnimalId,
-      sessionId: selectedAnimal ? selectedAnimal.sessionId : app.state.context.activeSessionId,
-      sessionName: selectedAnimal ? selectedAnimal.sessionName : (app.state.workspace.activeSession ? app.state.workspace.activeSession.name : ""),
+      sessionId: editingVisit ? editingVisit.sessionId : (selectedAnimal ? selectedAnimal.sessionId : app.state.context.activeSessionId),
+      sessionName: editingVisit ? editingVisit.sessionName : (selectedAnimal ? selectedAnimal.sessionName : (app.state.workspace.activeSession ? app.state.workspace.activeSession.name : "")),
       visitAt,
       visitPurpose: app.dom.refs.visitPurposeInput.value,
       operatorName: app.dom.refs.operatorNameInput.value.trim() || getDefaultOperatorName(),
@@ -698,22 +729,17 @@
         samplingPoint: null,
       },
       extensions: {
+        ...(editingVisit ? editingVisit.extensions : {}),
         editorLog: app.state.logRows.slice(),
-        mode: editorState.mode,
-        importedFromVisitId: editorState.importedFromVisitId,
+        mode: editingVisit ? "edit" : "new",
       },
       updatedBy: "demo_user",
       syncStatus: "synced",
     };
 
-    if (editorState.mode === "edit" && editorState.editingVisitId) {
-      const currentVisit = app.state.workspace.selectedVisit;
-
-      payload.id = editorState.editingVisitId;
-
-      if (currentVisit && currentVisit.id === editorState.editingVisitId && currentVisit.createdAt) {
-        payload.createdAt = currentVisit.createdAt;
-      }
+    if (editingVisit) {
+      payload.id = editingVisit.id;
+      payload.createdAt = editingVisit.createdAt;
     }
 
     return payload;
@@ -771,6 +797,26 @@
         uterus.leftHornNotes ||
         uterus.rightHornNotes
     );
+  }
+
+  async function confirmVisitOnSameDay(animalId, visitAt, pendingVisitId) {
+    const visitDay = app.utils.toLocalDateTimeInputValue(visitAt).slice(0, 10);
+    const visits = await app.data.repository.listAnimalVisits(app.data.activeClinicId, animalId);
+    const alreadyVisited = visits.some((visit) =>
+      visit.id !== pendingVisitId && visit.visitAt && app.utils.toLocalDateTimeInputValue(visit.visitAt).slice(0, 10) === visitDay
+    );
+
+    if (!alreadyVisited) {
+      return true;
+    }
+
+    const animal = app.state.workspace.selectedAnimal;
+    const subject = animal ? `L'animale ${animal.animalCode}` : "Questo animale";
+    return app.ui.confirmAction({
+      title: "Animale gi\u00e0 visitato",
+      message: `${subject} ha gi\u00e0 un'ecografia registrata il ${app.utils.formatLongDate(visitAt)}. Vuoi salvare una nuova visita per la stessa giornata?`,
+      confirmLabel: "Salva nuova visita",
+    });
   }
 
   function summarizeEditorStructures(structures) {
@@ -872,6 +918,9 @@
         type: editorType,
         size: structure.sizeMm || (editorType === "cyst" ? 6 : null),
         clSurf: structure.clAreaMm2,
+        clCavityAreaMm2: structure.clCavityAreaMm2,
+        clNetAreaMm2: structure.clNetAreaMm2,
+        isCavitary: structure.isCavitary,
         x: position.x,
         y: position.y,
         clockHour: structure.clockHour || null,
@@ -938,16 +987,12 @@
     app.state.structs = nextStructures;
   }
 
-  function loadVisitIntoEditor(visit, options) {
-    const settings = options || {};
-    const isEditMode = settings.mode === "edit";
-    const visitAtValue = isEditMode
-      ? app.utils.toLocalDateTimeInputValue(visit.visitAt)
-      : app.utils.toLocalDateTimeInputValue(new Date());
-
+  function loadVisitIntoEditor(visit) {
+    editorState.pendingVisitId = null;
+    editorState.pendingPregnancyCheckId = null;
     resetMeasurementState();
     applyContextValues({
-      visitAt: visitAtValue,
+      visitAt: app.utils.toLocalDateTimeInputValue(visit.visitAt),
       visitPurpose: visit.visitPurpose || "follicular_monitoring",
       programType: (visit.protocolContext && visit.protocolContext.programType) || "unknown",
       protocolName: (visit.protocolContext && visit.protocolContext.protocolName) || "",
@@ -1001,7 +1046,7 @@
     app.canvas.drawAll();
     renderAttachmentDrafts();
     renderProtocolEventDrafts();
-    setEditorMode(isEditMode ? "edit" : "import", visit);
+    setEditingVisit(visit);
     setEditorDirty(false);
   }
 
@@ -1009,21 +1054,79 @@
     init() {
       this.bindEvents();
       this.resetEditor();
-      renderAttachmentDrafts();
-      renderProtocolEventDrafts();
-      setEditorMode("new", null);
     },
 
     markDirty() {
       markEditorDirty();
     },
 
+    isEditingVisit(visitId) {
+      return Boolean(editorState.editingVisit && editorState.editingVisit.id === visitId);
+    },
+
+    async confirmLeave({ discardOnly = false } = {}) {
+      if (leaveDialogPending || editorState.saving) {
+        return false;
+      }
+
+      if (!editorState.dirty) {
+        return true;
+      }
+
+      const refs = app.dom.refs;
+      const dialog = refs.unsavedVisitDialog;
+      refs.unsavedVisitMessage.textContent = discardOnly
+        ? "La visita aperta fa parte dei dati da eliminare. Per proseguire, scarta le modifiche non salvate."
+        : "Ci sono modifiche non salvate nell'ecografia corrente. Vuoi salvarle prima di continuare?";
+      refs.unsavedVisitStatus.textContent = "";
+      refs.saveAndLeaveVisitBtn.hidden = discardOnly;
+      refs.saveAndLeaveVisitBtn.textContent = editorState.editingVisit
+        ? "Aggiorna visita e continua"
+        : "Salva nuova visita e continua";
+      dialog.returnValue = "";
+      leaveDialogPending = true;
+
+      return new Promise((resolve) => {
+        dialog.addEventListener("close", () => {
+          leaveDialogPending = false;
+          resolve(dialog.returnValue === "saved" || dialog.returnValue === "discard");
+        }, { once: true });
+        dialog.showModal();
+      });
+    },
+
     updatePostPartumDaysDisplay,
+    refreshOvarySwapButton,
 
     bindEvents() {
       app.dom.refs.saveVisitBtn.addEventListener("click", () => {
         this.saveCurrentVisit();
       });
+      const refs = app.dom.refs;
+      refs.unsavedVisitDialog.addEventListener("cancel", (event) => {
+        if (editorState.saving) {
+          event.preventDefault();
+        }
+      });
+      refs.saveAndLeaveVisitBtn.addEventListener("click", async () => {
+        setLeaveDialogBusy(true);
+        refs.unsavedVisitStatus.textContent = "Salvataggio in corso...";
+        try {
+          const saved = await this.saveCurrentVisit({
+            onError: (message) => { refs.unsavedVisitStatus.textContent = message; },
+          });
+
+          if (saved) {
+            refs.unsavedVisitDialog.close("saved");
+          }
+        } finally {
+          setLeaveDialogBusy(false);
+          if (refs.unsavedVisitDialog.open) {
+            refs.saveAndLeaveVisitBtn.focus();
+          }
+        }
+      });
+      app.dom.refs.swapOvarySidesBtn.addEventListener("click", swapOvarySides);
 
       const dirtySelector =
         "input, select, textarea, button.uparam-btn, button.draft-remove-btn, #pregnancyCheckEnabledInput";
@@ -1047,19 +1150,21 @@
         });
       }
 
-      app.dom.refs.resetVisitEditorBtn.addEventListener("click", () => {
-        const preserveCurrentEdit = editorState.mode === "edit" && editorState.editingVisitId;
+      app.dom.refs.resetVisitEditorBtn.addEventListener("click", async () => {
+        const preserveCurrentEdit = Boolean(editorState.editingVisit);
+        if (!(await this.confirmLeave())) {
+          return;
+        }
         this.resetEditor({ preserveCurrentEdit });
         app.ui.toast(preserveCurrentEdit ? "Editor ripristinato: puoi aggiornare la visita corrente" : "Editor visita ripristinato");
       });
 
-      app.dom.refs.newVisitFromScratchBtn.addEventListener("click", () => {
+      app.dom.refs.newVisitFromScratchBtn.addEventListener("click", async () => {
+        if (!(await this.confirmLeave())) {
+          return;
+        }
         this.resetEditor();
         app.ui.toast("Editor pronto per una nuova visita");
-      });
-
-      app.dom.refs.importSelectedVisitBtn.addEventListener("click", () => {
-        this.importSelectedVisit();
       });
 
       app.dom.refs.addAttachmentBtn.addEventListener("click", async () => {
@@ -1129,8 +1234,10 @@
     resetEditor(options) {
       const settings = options || {};
       const defaults = getDefaultContextValues();
-      const preserveCurrentEdit = Boolean(settings.preserveCurrentEdit && editorState.editingVisitId);
-      const editingVisitForMode = preserveCurrentEdit ? getCurrentEditingVisitForMode() : null;
+      const editingVisit = settings.preserveCurrentEdit ? editorState.editingVisit : null;
+      if (editingVisit) {
+        defaults.visitAt = app.utils.toLocalDateTimeInputValue(editingVisit.visitAt);
+      }
       const preservedValues = settings.preserveContext
         ? {
             visitAt: defaults.visitAt,
@@ -1146,10 +1253,8 @@
 
       editorState.attachmentDrafts = [];
       editorState.protocolEventDrafts = [];
-      editorState.importedFromVisitId = null;
-      if (!preserveCurrentEdit) {
-        editorState.editingVisitId = null;
-      }
+      editorState.pendingVisitId = null;
+      editorState.pendingPregnancyCheckId = null;
       resetMeasurementState();
       applyContextValues(preservedValues);
       clearAttachmentInputs();
@@ -1157,91 +1262,120 @@
       clearPregnancyCheckInputs();
       renderAttachmentDrafts();
       renderProtocolEventDrafts();
-      setEditorMode(preserveCurrentEdit ? "edit" : "new", editingVisitForMode);
-      setEditorDirty(preserveCurrentEdit);
+      setEditingVisit(editingVisit);
+      setEditorDirty(Boolean(editingVisit));
     },
 
-    importSelectedVisit() {
-      const visit = app.state.workspace.selectedVisit;
-
-      if (!visit) {
-        app.ui.toast("Seleziona prima una visita dallo storico o dalle ultime 3", "warn");
-        return;
+    async editVisit(visitId) {
+      const animalId = app.state.context.activeAnimalId;
+      if (app.workspace.isDeletingAnimal(animalId) || !(await this.confirmLeave())) {
+        return false;
       }
 
-      loadVisitIntoEditor(visit, { mode: "import" });
-      app.ui.toast("Visita selezionata importata nell'editor");
+      try {
+        await app.workspace.selectVisit(visitId);
+        const visit = app.state.workspace.selectedVisit;
+
+        if (!visit || visit.id !== visitId || app.state.context.activeAnimalId !== animalId) {
+          app.ui.toast("Visita non disponibile per la modifica", "warn");
+          return false;
+        }
+
+        loadVisitIntoEditor(visit);
+        app.navigation.show("operational");
+        app.dom.refs.newVisitFromScratchBtn.scrollIntoView({ block: "center" });
+        app.ui.toast("Visita aperta in modifica");
+        return true;
+      } catch (error) {
+        console.error(error);
+        app.ui.toast("Errore durante l'apertura della visita in modifica", "warn");
+        return false;
+      }
     },
 
-    editSelectedVisit() {
-      const visit = app.state.workspace.selectedVisit;
-
-      if (!visit) {
-        app.ui.toast("Seleziona prima una visita da modificare", "warn");
-        return;
+    async saveCurrentVisit({ onError } = {}) {
+      function fail(message) {
+        if (onError) {
+          onError(message);
+        } else {
+          app.ui.toast(message, "warn");
+        }
+        return false;
       }
 
-      loadVisitIntoEditor(visit, { mode: "edit" });
-      app.ui.toast("Visita aperta in modifica");
-    },
-
-    loadVisitForEdit(visit) {
-      if (!visit) {
-        app.ui.toast("Visita non disponibile per la modifica", "warn");
-        return;
+      if (editorState.saving) {
+        return false;
       }
 
-      loadVisitIntoEditor(visit, { mode: "edit" });
-    },
-
-    async saveCurrentVisit() {
       const animalId =
         app.state.context.activeAnimalId ||
         (app.state.workspace.selectedAnimal ? app.state.workspace.selectedAnimal.id : null);
 
       if (!animalId) {
-        app.ui.toast("Seleziona prima un animale dal pannello sinistro", "warn");
-        return;
+        return fail("Seleziona prima un animale dal pannello sinistro");
+      }
+
+      if (app.workspace.isDeletingAnimal(animalId)) {
+        return fail("Attendi la fine dell'eliminazione dell'animale");
       }
 
       if (!app.state.context.activeAnimalId) {
         app.state.context.activeAnimalId = animalId;
       }
 
-      const isImported = editorState.mode === "import";
-      const isEditing = editorState.mode === "edit";
+      const isEditing = Boolean(editorState.editingVisit);
 
       if (isEditing && !editorState.dirty) {
         app.ui.toast("La visita corrente e gia salvata");
         updateSaveVisitButtonLabel();
-        return;
-      }
-
-      try {
-        await addAttachmentDraft({ silent: true, silentIfEmpty: true });
-      } catch (error) {
-        console.error(error);
-        app.ui.toast("Errore durante il caricamento del file allegato", "warn");
-        return;
-      }
-
-      addProtocolEventDraft({ silent: true, silentIfEmpty: true });
-
-      const payload = buildVisitPayload();
-      const attachments = editorState.attachmentDrafts.slice();
-      const protocolEvents = editorState.protocolEventDrafts.slice();
-      const pregnancyCheck = buildPregnancyCheckPayload();
-
-      if (!isEditing && !hasMeaningfulVisitData(payload, attachments, protocolEvents, pregnancyCheck)) {
-        app.ui.toast("Inserisci almeno una struttura, un parametro uterino, una nota, un allegato o un evento", "warn");
-        return;
+        return true;
       }
 
       editorState.saving = true;
       updateSaveVisitButtonLabel();
+      refreshOvarySwapButton();
 
       try {
+        try {
+          await addAttachmentDraft({ silent: true, silentIfEmpty: true });
+        } catch (error) {
+          console.error(error);
+          return fail("Errore durante il caricamento del file allegato");
+        }
+
+        addProtocolEventDraft({ silent: true, silentIfEmpty: true });
+
+        const payload = buildVisitPayload();
+        const attachments = editorState.attachmentDrafts.slice();
+        const protocolEvents = editorState.protocolEventDrafts.slice();
+        const pregnancyCheck = buildPregnancyCheckPayload();
+
+        if (!isEditing && !hasMeaningfulVisitData(payload, attachments, protocolEvents, pregnancyCheck)) {
+          return fail("Inserisci almeno una struttura, un parametro uterino, una nota, un allegato o un evento");
+        }
+
+        const savedRevision = editorState.revision;
+        const changedDuringSave = "Ci sono nuove modifiche non salvate. Salva di nuovo per proseguire.";
+        if (!isEditing && !(await confirmVisitOnSameDay(animalId, payload.visitAt, editorState.pendingVisitId))) {
+          if (onError) {
+            onError("Nuova visita non salvata. La bozza resta aperta.");
+          }
+          return false;
+        }
+
+        if (editorState.revision !== savedRevision) {
+          return fail(changedDuringSave);
+        }
+
+        if (!payload.id) {
+          editorState.pendingVisitId = editorState.pendingVisitId || app.domain.modelUtils.createId("visit");
+          payload.id = editorState.pendingVisitId;
+        }
+
         const savedVisit = await app.data.repository.saveVisit(app.data.activeClinicId, animalId, payload);
+        // A retry after an attachment or refresh error must update the same visit.
+        setEditingVisit(savedVisit);
+        editorState.pendingVisitId = null;
 
         if (isEditing && typeof app.data.repository.replaceVisitAttachments === "function") {
           await app.data.repository.replaceVisitAttachments(app.data.activeClinicId, animalId, savedVisit.id, attachments);
@@ -1260,6 +1394,8 @@
         }
 
         if (pregnancyCheck && typeof app.data.repository.savePregnancyCheck === "function") {
+          editorState.pendingPregnancyCheckId = editorState.pendingPregnancyCheckId || app.domain.modelUtils.createId("preg");
+          pregnancyCheck.id = editorState.pendingPregnancyCheckId;
           await app.data.repository.savePregnancyCheck(app.data.activeClinicId, animalId, pregnancyCheck);
         }
 
@@ -1268,12 +1404,11 @@
         app.workspace.renderCurrentSession();
         await app.workspace.refreshAnimals(animalId);
         await app.workspace.selectVisit(savedVisit.id);
-        setEditorMode(
-          "edit",
-          app.state.workspace.selectedVisit && app.state.workspace.selectedVisit.id === savedVisit.id
-            ? app.state.workspace.selectedVisit
-            : savedVisit
-        );
+
+        if (editorState.revision !== savedRevision) {
+          return fail(changedDuringSave);
+        }
+        editorState.pendingPregnancyCheckId = null;
         setEditorDirty(false);
 
         const syncState =
@@ -1284,23 +1419,21 @@
 
         if (isEditing) {
           app.ui.toast(hasPendingSync ? "Visita aggiornata in locale, da sincronizzare" : "Visita aggiornata", hasPendingSync ? "gold" : undefined);
-        } else if (isImported) {
-          app.ui.toast(
-            hasPendingSync ? "Nuova visita derivata salvata in locale, da sincronizzare" : "Nuova visita derivata salvata",
-            hasPendingSync ? "gold" : undefined
-          );
         } else {
           app.ui.toast(
             hasPendingSync ? "Visita salvata in locale, da sincronizzare" : "Visita salvata",
             hasPendingSync ? "gold" : undefined
           );
         }
+        return true;
       } catch (error) {
         console.error(error);
-        app.ui.toast("Errore durante il salvataggio visita", "warn");
+        setEditorDirty(true);
+        return fail("Salvataggio non riuscito. Non chiudere la scheda: la visita resta aperta con le tue modifiche.");
       } finally {
         editorState.saving = false;
         updateSaveVisitButtonLabel();
+        refreshOvarySwapButton();
       }
     },
   };
