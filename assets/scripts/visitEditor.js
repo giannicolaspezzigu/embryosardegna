@@ -1287,6 +1287,7 @@
           return false;
         }
 
+        app.workspace.clearVisitReference();
         loadVisitIntoEditor(visit);
         app.navigation.show("operational");
         app.dom.refs.newVisitFromScratchBtn.scrollIntoView({ block: "center" });

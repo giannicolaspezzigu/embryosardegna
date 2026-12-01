@@ -1,5 +1,6 @@
 (function () {
   const app = (window.EmbryoApp = window.EmbryoApp || {});
+  const compactLayout = window.matchMedia("(max-width: 1180px), (max-width: 1440px) and (hover: none) and (pointer: coarse)");
 
   function getViewDefinitions() {
     const refs = app.dom.refs;
@@ -35,6 +36,7 @@
       const scrollingDown = currentScrollY > lastScrollY;
 
       document.body.classList.toggle("header-hidden", scrollingDown && currentScrollY > 12);
+      updateWorkbar();
 
       lastScrollY = currentScrollY;
       ticking = false;
@@ -50,9 +52,22 @@
       },
       { passive: true },
     );
+    window.addEventListener("resize", updateWorkbar);
+    compactLayout.addEventListener("change", updateWorkbar);
+    updateWorkbar();
+  }
+
+  function updateWorkbar() {
+    const body = document.body;
+    const compact = app.state.workspace.activeView === "operational" &&
+      (compactLayout.matches || !app.dom.refs.visitReference.hidden);
+    body.classList.toggle("workbar-mode", compact);
+    body.classList.toggle("past-header", compact && document.querySelector("body > header").getBoundingClientRect().bottom <= 0);
   }
 
   app.navigation = {
+    updateWorkbar,
+
     init() {
       const refs = app.dom.refs;
 
@@ -70,12 +85,22 @@
 
       refs.openVisitEntryBtn?.addEventListener("click", () => {
         this.show("operational");
-        refs.visitEntryTools.focus({ preventScroll: true });
-        refs.visitEntryTools.scrollIntoView({ block: "start" });
+        this.goToVisitEntry();
       });
+      refs.tabletWorkbarSync.addEventListener("click", () => refs.syncStatusBtn.click());
 
       this.show("operational");
       initHeaderScrollBehavior();
+    },
+
+    goToVisitEntry() {
+      const { visitReference, visitEntryTools } = app.dom.refs;
+      const target = visitReference.hidden ? visitEntryTools : visitReference;
+      target.focus({ preventScroll: true });
+      const anchor = target.getBoundingClientRect().top > visitEntryTools.getBoundingClientRect().top
+        ? visitEntryTools
+        : target;
+      anchor.scrollIntoView({ block: "start" });
     },
 
     show(viewName) {
@@ -91,6 +116,7 @@
       });
 
       app.state.workspace.activeView = nextView;
+      updateWorkbar();
 
       if (nextView === "management" && app.managementView && typeof app.managementView.refresh === "function") {
         app.managementView.refresh();

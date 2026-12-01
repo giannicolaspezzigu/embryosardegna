@@ -668,6 +668,17 @@
     bindEvents() {
       const refs = app.dom.refs;
 
+      refs.toggleAnimalsPanelBtn.addEventListener("click", () => {
+        const collapsed = refs.animalsPanel.classList.toggle("is-collapsed");
+        refs.animalSidebarTools.hidden = collapsed;
+        refs.animalList.hidden = collapsed;
+        refs.toggleAnimalsPanelBtn.setAttribute("aria-expanded", String(!collapsed));
+        const label = collapsed ? "Espandi" : "Comprimi";
+        refs.animalsPanelToggleLabel.textContent = label;
+        refs.toggleAnimalsPanelBtn.setAttribute("aria-label", `${label} elenco animali`);
+        refs.toggleAnimalsPanelBtn.title = `${label} elenco animali`;
+      });
+
       refs.animalSearchInput.addEventListener("input", (event) => {
         app.state.workspace.animalSearchTerm = event.target.value.trim().toLowerCase();
         this.renderAnimalList();
@@ -735,28 +746,23 @@
         });
       });
 
-      refs.recentVisitsList.addEventListener("click", (event) => {
-        const item = event.target.closest("[data-visit-id]");
-
-        if (!item) {
-          return;
-        }
-
-        this.selectVisit(item.dataset.visitId);
-      });
+      refs.recentVisitsList.addEventListener("click", (event) => this.handleVisitChoice(event));
+      refs.visitHistoryList.addEventListener("click", (event) => this.handleVisitChoice(event));
 
       refs.toggleVisitHistoryBtn.addEventListener("click", () => {
         this.toggleVisitHistory();
       });
 
-      refs.visitHistoryList.addEventListener("click", (event) => {
-        const item = event.target.closest("[data-visit-id]");
+      refs.toggleVisitDetailBtn.addEventListener("click", () => {
+        const expanded = refs.visitDetailBody.hidden;
+        refs.visitDetailBody.hidden = !expanded;
+        refs.toggleVisitDetailBtn.textContent = expanded ? "Comprimi dettaglio" : "Espandi dettaglio";
+        refs.toggleVisitDetailBtn.setAttribute("aria-expanded", String(expanded));
+      });
 
-        if (!item) {
-          return;
-        }
-
-        this.selectVisit(item.dataset.visitId);
+      refs.unpinVisitReferenceBtn.addEventListener("click", () => {
+        this.clearVisitReference();
+        refs.visitEntryTools.focus({ preventScroll: true });
       });
 
       refs.selectedVisitDetail.addEventListener("click", (event) => {
@@ -845,6 +851,8 @@
       const session = app.state.workspace.activeSession;
       const label = session ? session.name : "--";
       app.dom.refs.openSessionModalBtn.textContent = `Sessione: ${label}`;
+      app.dom.refs.tabletWorkbarSession.textContent = session ? session.name : "Nessuna sessione";
+      app.dom.refs.tabletWorkbarSession.title = session ? `Sessione: ${session.name}` : "Nessuna sessione";
       app.dom.refs.managementSessionHeading.textContent = session
         ? `Sessione corrente: ${session.name}`
         : "Carica, crea o modifica una sessione di studio";
@@ -1227,7 +1235,7 @@
             "</div>" +
             `<div class="visit-card-meta">${escapeHtml(visit.summary.headline || "Sintesi non disponibile")}</div>` +
             visitBody +
-            "</button>"
+            "</button>" + (isActive ? this.renderVisitReferenceAction(visit.id) : "")
           );
         })
         .join("");
@@ -1256,10 +1264,64 @@
             "</div>" +
             `<div class="visit-row-meta">${escapeHtml(formatVisitPurpose(visit.visitPurpose))} | ${escapeHtml(visit.summary.headline || "Senza headline")}</div>` +
             visitBody +
-            "</button>"
+            "</button>" + (isActive ? this.renderVisitReferenceAction(visit.id) : "")
           );
         })
         .join("");
+    },
+
+    renderVisitReferenceAction(visitId) {
+      const label = this.pinnedVisitId === visitId ? "Vai al confronto" : "Fissa per confronto";
+      return `<button class="clr-btn visit-reference-action" type="button" data-pin-visit-id="${escapeHtml(visitId)}" aria-controls="visitReference">${label}</button>`;
+    },
+
+    handleVisitChoice(event) {
+      const pin = event.target.closest("[data-pin-visit-id]");
+      if (pin) {
+        if (pin.dataset.pinVisitId === app.state.context.activeVisitId) {
+          this.pinnedVisitId = pin.dataset.pinVisitId;
+          this.renderVisitReference();
+          const visits = this.getSelectedAnimalVisits();
+          this.renderRecentVisits(visits);
+          this.renderVisitHistory(visits);
+          app.navigation.goToVisitEntry();
+        }
+        return;
+      }
+
+      const item = event.target.closest("[data-visit-id]");
+      if (item) {
+        this.selectVisit(item.dataset.visitId, { fromHistory: true });
+      }
+    },
+
+    renderVisitReference() {
+      const refs = app.dom.refs;
+      const visit = this.getSelectedAnimalVisits().find((item) => item.id === this.pinnedVisitId);
+      refs.visitReference.hidden = !visit;
+      app.navigation.updateWorkbar();
+      if (!visit) {
+        this.pinnedVisitId = null;
+        refs.visitReferenceGraphics.replaceChildren();
+        refs.visitReferenceMeta.textContent = "";
+        return;
+      }
+
+      const animalCode = app.state.workspace.selectedAnimal.animalCode;
+      refs.visitReferenceMeta.textContent = `${animalCode} | ${app.utils.formatShortDateTime(visit.visitAt)}`;
+      refs.visitReferenceGraphics.innerHTML = buildVisitOvaryPreview(visit);
+    },
+
+    clearVisitReference() {
+      if (!this.pinnedVisitId) {
+        return;
+      }
+
+      this.pinnedVisitId = null;
+      this.renderVisitReference();
+      const visits = this.getSelectedAnimalVisits();
+      this.renderRecentVisits(visits);
+      this.renderVisitHistory(visits);
     },
 
     renderVisitHistoryPanelState() {
@@ -1280,7 +1342,7 @@
       this.setVisitHistoryExpanded(!app.state.workspace.visitHistoryExpanded);
     },
 
-    async selectVisit(visitId) {
+    async selectVisit(visitId, { fromHistory = false } = {}) {
       const animalId = app.state.context.activeAnimalId;
 
       if (!animalId) {
@@ -1293,10 +1355,15 @@
         return;
       }
 
+      if (fromHistory && visitId !== this.pinnedVisitId) {
+        this.pinnedVisitId = null;
+      }
+
       app.state.context.activeVisitId = visitId;
       app.state.workspace.selectedVisit = visit;
 
       const visits = app.state.workspace.visitsByAnimalId[animalId] || [];
+      this.renderVisitReference();
       this.renderRecentVisits(visits);
       this.renderVisitHistory(visits);
       this.renderVisitDetail(visit);
@@ -1330,6 +1397,8 @@
     clearSelectedVisit() {
       app.state.context.activeVisitId = null;
       app.state.workspace.selectedVisit = null;
+      this.pinnedVisitId = null;
+      this.renderVisitReference();
       app.dom.refs.editSelectedVisitBtn.hidden = true;
       app.dom.refs.selectedVisitHeading.textContent = "Nessuna ecografia selezionata";
       app.dom.refs.selectedVisitMeta.textContent = "Seleziona una visita per visualizzare il dettaglio completo.";
@@ -1341,6 +1410,8 @@
     syncSelectedAnimalToEditor(animal) {
       const refs = app.dom.refs;
       refs.sheepId.value = animal ? animal.animalCode : "";
+      refs.tabletWorkbarAnimal.textContent = animal ? animal.animalCode : "Nessun animale";
+      refs.tabletWorkbarAnimal.title = refs.tabletWorkbarAnimal.textContent;
       if (refs.editorAnimalCode) {
         refs.editorAnimalCode.textContent = animal ? animal.animalCode : "Nessun animale selezionato";
       }

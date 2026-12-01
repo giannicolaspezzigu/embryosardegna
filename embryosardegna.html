@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Embryo Sardegna - Follicular Dynamic Evaluation</title>
 <link rel="icon" type="image/jpeg" href="assets/images/embryosardegna-logo.jpg">
-<link rel="stylesheet" href="assets/styles/app.css?v=1.5-ui2">
+<link rel="stylesheet" href="assets/styles/app.css?v=1.5-ui4">
 </head>
 <body data-theme="dark">
 <script>
@@ -90,6 +90,15 @@
   </div>
 </header>
 
+<div class="tablet-workbar" id="tabletWorkbar" role="group" aria-label="Contesto operativo">
+  <strong id="tabletWorkbarAnimal">Nessun animale</strong>
+  <span id="tabletWorkbarSession" class="tablet-workbar-session">Nessuna sessione</span>
+  <button id="tabletWorkbarSync" class="tablet-workbar-sync" type="button" title="Stato sincronizzazione">
+    <span class="sync-dot" id="tabletWorkbarSyncDot" aria-hidden="true"></span>
+    <span id="tabletWorkbarSyncText">Sync --</span>
+  </button>
+</div>
+
 <nav class="view-nav" aria-label="Viste applicazione">
   <button class="view-tab active" id="showOperationalViewBtn" type="button">Operativa</button>
   <button class="view-tab" id="showManagementViewBtn" type="button">Database</button>
@@ -97,13 +106,19 @@
 </nav>
 
 <div class="app-shell">
-  <aside class="sidebar">
+  <aside class="sidebar" id="animalsPanel" aria-label="Animali">
     <div class="card sidebar-card">
       <div class="card-header">
-        <div class="card-title">&#x1F40F; Animali</div>
-        <div class="mini-badge" id="animalCountBadge">0</div>
+        <div class="card-title sidebar-title">&#x1F40F; Animali</div>
+        <div class="sidebar-heading-actions">
+          <div class="mini-badge" id="animalCountBadge">0</div>
+          <button class="sidebar-toggle" id="toggleAnimalsPanelBtn" type="button" aria-label="Comprimi elenco animali" title="Comprimi elenco animali" aria-expanded="true" aria-controls="animalSidebarTools animalList">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            <span id="animalsPanelToggleLabel">Comprimi</span>
+          </button>
+        </div>
       </div>
-      <div class="card-body sidebar-tools">
+      <div class="card-body sidebar-tools" id="animalSidebarTools">
         <input class="sidebar-input" id="animalSearchInput" type="text" placeholder="Cerca animale, allevamento, tag">
         <button class="primary-btn" id="newAnimalBtn" type="button">+ Nuovo animale</button>
       </div>
@@ -156,9 +171,12 @@
             <div class="card-title">Dettaglio Ecografia</div>
             <div class="workspace-subheading" id="selectedVisitHeading">Nessuna ecografia selezionata</div>
           </div>
-          <button class="clr-btn card-header-toggle-btn" id="editSelectedVisitBtn" type="button" hidden>Modifica visita</button>
+          <div class="visit-detail-actions">
+            <button class="clr-btn card-header-toggle-btn" id="toggleVisitDetailBtn" type="button" aria-expanded="true" aria-controls="visitDetailBody">Comprimi dettaglio</button>
+            <button class="clr-btn card-header-toggle-btn" id="editSelectedVisitBtn" type="button" hidden>Modifica visita</button>
+          </div>
         </div>
-        <div class="card-body">
+        <div class="card-body collapsible-card-body" id="visitDetailBody">
           <div class="entity-meta" id="selectedVisitMeta">Seleziona una visita per visualizzare il dettaglio completo.</div>
           <div class="visit-detail" id="selectedVisitDetail"></div>
         </div>
@@ -297,6 +315,17 @@
       </div>
 
       <div class="main">
+        <section class="full visit-reference" id="visitReference" aria-labelledby="visitReferenceHeading" tabindex="-1" hidden>
+          <div class="visit-reference-head">
+            <div class="visit-reference-copy">
+              <h2 id="visitReferenceHeading">Ecografia di riferimento</h2>
+              <div id="visitReferenceMeta" class="visit-reference-meta"></div>
+            </div>
+            <button class="clr-btn visit-reference-release" id="unpinVisitReferenceBtn" type="button">Sgancia</button>
+          </div>
+          <div id="visitReferenceGraphics" class="visit-reference-graphics"></div>
+        </section>
+
         <div class="card full panel-structure-tray" id="visitEntryTools" role="region" aria-labelledby="visitEntryToolsTitle" tabindex="-1">
           <div class="card-header">
             <div class="card-title" id="visitEntryToolsTitle">&#x1F4E6; Struttura da aggiungere - seleziona e tocca l'ovaio</div>
@@ -306,7 +335,7 @@
           </div>
         </div>
 
-        <div class="full">
+        <div class="full editor-voice-tools">
           <div class="voice-row">
             <button class="voice-btn" id="voiceBtn" type="button">
               <span class="voice-icon" aria-hidden="true">&#x1F399;&#xFE0F;</span>
@@ -319,7 +348,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card editor-left-ovary">
           <div class="card-header">
             <div class="ovary-title-l">&#x25C0; Ovaio Sinistro</div>
             <div class="ftot-badge" id="ftot-L">-</div>
@@ -329,7 +358,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card editor-right-ovary">
           <div class="card-header">
             <div class="ovary-title-r">Ovaio Destro &#x25B6;</div>
             <div class="ftot-badge" id="ftot-R">-</div>
@@ -1073,22 +1102,22 @@
 <script src="assets/scripts/repositories/localPersistence.js?v=1.5"></script>
 <script src="assets/scripts/repositories/syncedRepository.js?v=1.5"></script>
 <script src="assets/scripts/repositories/bootstrap.js?v=1.5"></script>
-<script src="assets/scripts/dom.js?v=1.5-ui2"></script>
+<script src="assets/scripts/dom.js?v=1.5-ui4"></script>
 <script src="assets/scripts/theme.js?v=1.5"></script>
 <script src="assets/scripts/session.js?v=1.5"></script>
-<script src="assets/scripts/ui.js?v=1.5"></script>
+<script src="assets/scripts/ui.js?v=1.5-ui3"></script>
 <script src="assets/scripts/canvas.js?v=1.5"></script>
 <script src="assets/scripts/voice.js?v=1.5"></script>
 <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
 <script src="assets/scripts/export.js?v=1.5"></script>
 <script src="assets/scripts/backup.js?v=1.5"></script>
-<script src="assets/scripts/navigation.js?v=1.5-ui2"></script>
+<script src="assets/scripts/navigation.js?v=1.5-ui4"></script>
 <script src="assets/scripts/attachmentViewer.js?v=1.5"></script>
-<script src="assets/scripts/workspace.js?v=1.5-ui2"></script>
+<script src="assets/scripts/workspace.js?v=1.5-ui4"></script>
 <script src="assets/scripts/managementView.js?v=1.5"></script>
 <script src="assets/scripts/analyticsView.js?v=1.5"></script>
-<script src="assets/scripts/visitEditor.js?v=1.5-ui2"></script>
+<script src="assets/scripts/visitEditor.js?v=1.5-ui3"></script>
 <script src="assets/scripts/app.js?v=1.5"></script>
 </body>
 </html>

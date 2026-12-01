@@ -594,6 +594,9 @@
       refs.syncStatusBtn.title = uiConfig.title;
       refs.syncStatusText.textContent = uiConfig.label;
       refs.syncStatusDot.dataset.syncTone = uiConfig.tone;
+      refs.tabletWorkbarSync.title = uiConfig.title;
+      refs.tabletWorkbarSyncText.textContent = uiConfig.label;
+      refs.tabletWorkbarSyncDot.dataset.syncTone = uiConfig.tone;
     },
 
     syncBootLoadingFromStorage() {
