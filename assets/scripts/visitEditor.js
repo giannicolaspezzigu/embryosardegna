@@ -4,6 +4,7 @@
   const editorState = {
     attachmentDrafts: [],
     protocolEventDrafts: [],
+    editingProtocolEventId: null,
     editingVisit: null,
     pendingVisitId: null,
     pendingPregnancyCheckId: null,
@@ -15,6 +16,12 @@
 
   function createEmptyDraftState(message) {
     return `<div class="empty-state">${message}</div>`;
+  }
+
+  function escapeEventText(value) {
+    return String(value || "").replace(/[&<>"']/g, (character) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[character]);
   }
 
   function roundNormalized(value, max) {
@@ -272,7 +279,7 @@
       return {
         side,
         type: mappedType,
-        sizeMm: mappedType === "follicle" || mappedType === "cyst" ? Number(structure.size) : null,
+        sizeMm: (mappedType === "follicle" || mappedType === "cyst") && structure.size != null ? Number(structure.size) : null,
         clAreaMm2: isCL ? structure.clSurf ?? null : null,
         clCavityAreaMm2: isCL ? structure.clCavityAreaMm2 ?? null : null,
         clNetAreaMm2: isCL ? structure.clNetAreaMm2 ?? null : null,
@@ -445,6 +452,7 @@
     app.ui.resetTranscript();
     app.dom.refs.annotationField.value = "";
     app.dom.refs.clModal.close();
+    app.canvas.closeCystModal();
     app.stateApi.selectFollicle(3, null);
     app.ui.refreshTray();
     app.canvas.drawAll();
@@ -460,6 +468,15 @@
     app.dom.refs.protocolEventNameInput.value = "";
     app.dom.refs.protocolEventNotesInput.value = "";
     app.dom.refs.protocolEventAtInput.value = app.dom.refs.visitDatetimeInput.value || app.utils.toLocalDateTimeInputValue(new Date());
+    editorState.editingProtocolEventId = null;
+    if (app.sessionGroups && app.dom.refs.protocolVolumeInput) {
+      const refs = app.dom.refs;
+      refs.protocolVolumeInput.value = "";
+      refs.protocolVolumeCustomInput.value = "";
+      refs.protocolVolumeDetailInput.value = "";
+      refs.protocolVolumeCustomField.hidden = true;
+      refs.addProtocolEventBtn.textContent = "Aggiungi evento";
+    }
   }
 
   function clearPregnancyCheckInputs() {
@@ -529,20 +546,35 @@
   }
 
   function createProtocolEventDraftFromInputs() {
-    const name = app.dom.refs.protocolEventNameInput.value.trim();
-    const notes = app.dom.refs.protocolEventNotesInput.value.trim();
-    const type = app.dom.refs.protocolEventTypeInput.value;
+    const refs = app.dom.refs;
+    const name = refs.protocolEventNameInput.value.trim();
+    const notes = refs.protocolEventNotesInput.value.trim();
+    const type = refs.protocolEventTypeInput.value;
+    const previous = editorState.protocolEventDrafts.find(({id}) => id === editorState.editingProtocolEventId);
+    let volumeFields = {};
 
-    if (!name && !notes) {
+    if (app.sessionGroups && refs.protocolVolumeInput) {
+      const selection = refs.protocolVolumeInput.value;
+      const raw = selection === "custom" ? refs.protocolVolumeCustomInput.value.trim() : selection;
+      const volumeMl = raw === "" ? null : /^(?:\d+(?:[.,]\d+)?|[.,]\d+)$/.test(raw) ? Number(raw.replace(",", ".")) : NaN;
+      if (selection && (!Number.isFinite(volumeMl) || volumeMl <= 0)) throw new Error("Inserisci un volume in mL maggiore di zero.");
+      if (selection && !name) throw new Error("Indica il nome dell'evento prima di salvare il volume.");
+      volumeFields = { volumeMl, administrationDetail: refs.protocolVolumeDetailInput.value.trim() };
+    }
+
+    if (!name && !notes && !volumeFields.administrationDetail && !previous) {
       return null;
     }
 
     return {
-      id: app.domain.modelUtils.createId("evt"),
-      eventAt: app.utils.localDateTimeInputToIso(app.dom.refs.protocolEventAtInput.value),
+      ...previous,
+      id: previous?.id || app.domain.modelUtils.createId("evt"),
+      eventAt: previous && refs.protocolEventAtInput.value === app.utils.toLocalDateTimeInputValue(previous.eventAt)
+        ? previous.eventAt : app.utils.localDateTimeInputToIso(refs.protocolEventAtInput.value),
       type,
       name: name || getEventTypeLabel(type),
       notes,
+      ...volumeFields,
     };
   }
 
@@ -584,13 +616,17 @@
 
     protocolEventDraftList.innerHTML = editorState.protocolEventDrafts
       .map((draft, index) => {
+        const volume = app.sessionGroups && Number.isFinite(draft.volumeMl) ? ` | ${draft.volumeMl.toLocaleString("it-IT")} mL` : "";
+        const specification = app.sessionGroups && draft.administrationDetail ? `<span>${escapeEventText(draft.administrationDetail)}</span>` : "";
+        const edit = app.sessionGroups ? `<button class="secondary-btn" type="button" data-draft-edit="${index}">Modifica</button>` : "";
         return (
           '<div class="draft-item">' +
           '<div class="draft-meta">' +
-          `<strong>${draft.name || "Evento protocollo"}</strong>` +
-          `<span>${getEventTypeLabel(draft.type)} | ${app.utils.formatShortDateTime(draft.eventAt)}</span>` +
-          `<span>${draft.notes || "Nessuna nota"}</span>` +
+          `<strong>${escapeEventText(draft.name || "Evento protocollo")}</strong>` +
+          `<span>${escapeEventText(getEventTypeLabel(draft.type))} | ${escapeEventText(app.utils.formatShortDateTime(draft.eventAt))}${volume}</span>` +
+          `<span>${escapeEventText(draft.notes || "Nessuna nota")}</span>${specification}` +
           "</div>" +
+          edit +
           `<button class="draft-remove-btn" type="button" data-draft-type="event" data-draft-index="${index}">Rimuovi</button>` +
           "</div>"
         );
@@ -637,16 +673,40 @@
       return false;
     }
 
-    editorState.protocolEventDrafts.push(draft);
+    const index = editorState.protocolEventDrafts.findIndex(({id}) => id === draft.id);
+    if (index >= 0) {
+      editorState.protocolEventDrafts[index] = draft;
+    } else {
+      editorState.protocolEventDrafts.push(draft);
+    }
     clearProtocolEventInputs();
     renderProtocolEventDrafts();
     markEditorDirty();
 
     if (!settings.silent) {
-      app.ui.toast("Evento protocollo aggiunto");
+      app.ui.toast(index >= 0 ? "Evento aggiornato" : "Evento protocollo aggiunto");
     }
 
     return true;
+  }
+
+  function editProtocolEventDraft(index) {
+    const draft = editorState.protocolEventDrafts[index];
+    if (!draft || !app.sessionGroups) return;
+    const refs = app.dom.refs;
+    const volume = Number.isFinite(draft.volumeMl) ? String(draft.volumeMl) : "";
+    const isCustom = Boolean(volume) && !Array.from(refs.protocolVolumeInput.options).some(({value}) => value === volume);
+    editorState.editingProtocolEventId = draft.id;
+    refs.protocolEventAtInput.value = app.utils.toLocalDateTimeInputValue(draft.eventAt);
+    refs.protocolEventTypeInput.value = draft.type;
+    refs.protocolEventNameInput.value = draft.name;
+    refs.protocolEventNotesInput.value = draft.notes;
+    refs.protocolVolumeInput.value = isCustom ? "custom" : volume;
+    refs.protocolVolumeCustomInput.value = isCustom ? volume : "";
+    refs.protocolVolumeCustomField.hidden = !isCustom;
+    refs.protocolVolumeDetailInput.value = draft.administrationDetail || "";
+    refs.addProtocolEventBtn.textContent = "Aggiorna evento";
+    refs.protocolEventNameInput.focus();
   }
 
   function setPregnancyCheckEnabled(enabled) {
@@ -922,7 +982,7 @@
 
       return {
         type: editorType,
-        size: structure.sizeMm || (editorType === "cyst" ? 6 : null),
+        size: structure.sizeMm ?? (editorType === "cyst" && !app.sessionGroups ? 6 : null),
         clSurf: structure.clAreaMm2,
         clCavityAreaMm2: structure.clCavityAreaMm2,
         clNetAreaMm2: structure.clNetAreaMm2,
@@ -976,7 +1036,7 @@
     });
 
     pushMissing("cyst", Math.max(0, (sideCounts.cysts || 0) - afterTotal.cysts), (_, globalIndex) => {
-      return createSyntheticImportedStructure(side, "cyst", globalIndex, 8, null);
+      return createSyntheticImportedStructure(side, "cyst", globalIndex, app.sessionGroups ? null : 8, null);
     });
 
     return editorStructures;
@@ -1034,6 +1094,7 @@
 
     editorState.protocolEventDrafts = (visit.events || []).map((eventRecord) => {
       return {
+        ...eventRecord,
         id: eventRecord.id,
         eventAt: eventRecord.eventAt,
         type: eventRecord.type,
@@ -1203,17 +1264,36 @@
       });
 
       app.dom.refs.addProtocolEventBtn.addEventListener("click", () => {
-        addProtocolEventDraft();
+        try {
+          addProtocolEventDraft();
+        } catch (error) {
+          app.ui.toast(error.message, "warn");
+        }
       });
 
+      const { protocolVolumeField, protocolVolumeDetailField, protocolVolumeCustomField, protocolVolumeInput } = app.dom.refs;
+      if (app.sessionGroups && protocolVolumeInput) {
+        protocolVolumeField.hidden = false;
+        protocolVolumeDetailField.hidden = false;
+        protocolVolumeInput.addEventListener("change", () => {
+          protocolVolumeCustomField.hidden = protocolVolumeInput.value !== "custom";
+        });
+      }
+
       app.dom.refs.protocolEventDraftList.addEventListener("click", (event) => {
+        const edit = event.target.closest("[data-draft-edit]");
+        if (edit) {
+          editProtocolEventDraft(Number(edit.dataset.draftEdit));
+          return;
+        }
         const button = event.target.closest("[data-draft-type='event']");
 
         if (!button) {
           return;
         }
 
-        editorState.protocolEventDrafts.splice(Number(button.dataset.draftIndex), 1);
+        const [removed] = editorState.protocolEventDrafts.splice(Number(button.dataset.draftIndex), 1);
+        if (removed?.id === editorState.editingProtocolEventId) clearProtocolEventInputs();
         renderProtocolEventDrafts();
         markEditorDirty();
       });
@@ -1350,7 +1430,11 @@
           return fail("Errore durante il caricamento del file allegato");
         }
 
-        addProtocolEventDraft({ silent: true, silentIfEmpty: true });
+        try {
+          addProtocolEventDraft({ silent: true, silentIfEmpty: true });
+        } catch (error) {
+          return fail(error.message);
+        }
 
         const payload = buildVisitPayload();
         const attachments = editorState.attachmentDrafts.slice();

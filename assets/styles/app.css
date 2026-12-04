@@ -936,6 +936,12 @@ body[data-theme="light"] .sync-pill:is([data-sync-tone="pending"], [data-sync-to
 }
 
 .sidebar-input,
+#protocolVolumeField[hidden],
+#protocolVolumeCustomField[hidden],
+#protocolVolumeDetailField[hidden] {
+  display: none;
+}
+
 .form-field input,
 .form-field select {
   width: 100%;

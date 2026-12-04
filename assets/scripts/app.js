@@ -38,6 +38,7 @@
     }
 
     app.dom.init();
+    app.sessionGroups?.mount();
     app.theme.init();
     app.ui.init();
 

@@ -5,8 +5,7 @@
   const DAYS_PER_DECIMAL_MONTH = 30;
   const LEFT_BUCKETS = [1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8];
   const RIGHT_BUCKETS = [1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5];
-  const LEFT_COLUMNS = ["I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U"];
-  const RIGHT_COLUMNS = ["W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH", "AI"];
+  const STANDARD_DIAMETERS = [...new Set([...LEFT_BUCKETS, ...RIGHT_BUCKETS])].sort((a, b) => a - b);
   const PDF_FALLBACK_HOURS = [10, 2, 4, 8, 12, 6, 1, 5, 7, 11, 3, 9];
   const PDF_SIDE_HOURS = [12, 3, 6, 9];
   const PDF_LAYOUT = {
@@ -19,7 +18,6 @@
     footerHeight: 7,
     cardsPerRow: 3,
   };
-  const FIRST_DYNAMIC_COLUMN_INDEX = 40;
   const CL_COLUMN_WIDTH = 10.6328125;
   const OVULATION_COUNT_COLUMN_WIDTH = 12.6328125;
   const COLUMN_WIDTHS = [
@@ -131,12 +129,15 @@
       row2LeftMedium: withFont(base(mediumYellow), 11, true, true),
       row2LeftLarge: withFont(base(rightPinkSoft), 11, true, true),
       row2Totals: withFont(base(totalGreen), 11, true, true),
+      row2Cysts: withFont(base("FFF2B8B8"), 11, true, true),
       dataIndex: withFont(base(paleYellowSoft), 16, true, false),
       dataId: withFont(base(paleYellowSoft), 14, true, false),
       dataDate: Object.assign(base(paleYellowSoft), {
         numFmt: "dd/mm/yyyy hh:mm",
       }),
       dataText: base(paleYellowSoft),
+      dataGroup: withFont(base(paleYellowSoft), 11, false, true),
+      dataCysts: withFont(base("FFFFE3E3"), 11, false, true),
       dataAgeMonths: Object.assign(base(paleYellowSoft), {
         numFmt: "0.0",
       }),
@@ -187,6 +188,10 @@
     }
 
     return columnName;
+  }
+
+  function columnNumberFromName(name) {
+    return [...name].reduce((number, letter) => number * 26 + letter.charCodeAt(0) - 64, 0);
   }
 
   function normalizeExportSize(size, buckets) {
@@ -442,8 +447,14 @@
     }, {});
   }
 
-  function buildSideBucketCounts(visit, sideKey, buckets) {
-    const result = buildBucketMap(buckets);
+  function exactPositiveNumber(value) {
+    if (typeof value !== "number" && (typeof value !== "string" || !/^\d+(?:[.,]\d+)?$/.test(value.trim()))) return null;
+    const number = Number(typeof value === "string" ? value.trim().replace(",", ".") : value);
+    return Number.isFinite(number) && number > 0 ? number : null;
+  }
+
+  function buildSideBucketCounts(visit, sideKey, buckets, useExact) {
+    const result = useExact ? {} : buildBucketMap(buckets);
     const structures = getSideStructures(visit, sideKey);
 
     for (let index = 0; index < structures.length; index += 1) {
@@ -453,13 +464,10 @@
         continue;
       }
 
-      const bucket = normalizeExportSize(structure.sizeMm || structure.size, buckets);
+      const size = structure.sizeMm ?? structure.size;
+      const bucket = useExact ? exactPositiveNumber(size) : normalizeExportSize(size, buckets);
 
-      if (bucket === null || result[bucket] === undefined) {
-        continue;
-      }
-
-      result[bucket] += 1;
+      if (bucket !== null) result[bucket] = (result[bucket] || 0) + 1;
     }
 
     return result;
@@ -534,7 +542,7 @@
     return Math.max(sideTotal, Number(totalCounts.ovulations) || 0);
   }
 
-  function buildSideSummary(visit, sideKey, buckets) {
+  function buildSideSummary(visit, sideKey, follicleCounts, useExact) {
     const structures = getSideStructures(visit, sideKey);
     const sideCounts = getSideCounts(visit, sideKey);
 
@@ -545,22 +553,13 @@
       return "/";
     }
 
-    const follicleCounts = buildBucketMap(buckets);
     let clCount = 0;
     let cavitaryClCount = 0;
     let ovulationCount = 0;
-    let cystCount = 0;
+    const cystSizes = [];
 
     for (let index = 0; index < structures.length; index += 1) {
       const structure = structures[index];
-
-      if (isFollicleStructure(structure)) {
-        const bucket = normalizeExportSize(structure.sizeMm || structure.size, buckets);
-        if (bucket !== null && follicleCounts[bucket] !== undefined) {
-          follicleCounts[bucket] += 1;
-        }
-        continue;
-      }
 
       if (isCorpusLuteumStructure(structure)) {
         if (structure.isCavitary) {
@@ -577,13 +576,13 @@
       }
 
       if (isCystStructure(structure)) {
-        cystCount += 1;
+        cystSizes.push(exactPositiveNumber(structure.sizeMm ?? structure.size));
       }
     }
 
     clCount = Math.max(clCount, Number(sideCounts.corporaLutea) || 0);
     ovulationCount = Math.max(ovulationCount, Number(sideCounts.ovulations) || 0);
-    cystCount = Math.max(cystCount, Number(sideCounts.cysts) || 0);
+    const cystCount = Math.max(cystSizes.length, Number(sideCounts.cysts) || 0);
 
     const parts = [];
 
@@ -600,7 +599,14 @@
     }
 
     if (cystCount) {
-      parts.push(cystCount > 1 ? `${cystCount}Cisti` : "Cisti");
+      if (useExact) {
+        const measured = cystSizes.filter((size) => size !== null);
+        measured.forEach((size) => parts.push(`Cisti ${formatMeasuredNumber(size)} mm`));
+        const unmeasured = cystCount - measured.length;
+        if (unmeasured) parts.push(`${unmeasured > 1 ? `${unmeasured} ` : ""}Cisti senza misura`);
+      } else {
+        parts.push(cystCount > 1 ? `${cystCount}Cisti` : "Cisti");
+      }
     }
 
     const bucketEntries = Object.keys(follicleCounts)
@@ -617,42 +623,65 @@
     return parts.join(" ") || "/";
   }
 
-  function countMapToArray(countMap, buckets) {
-    return buckets.map((bucket) => countMap[bucket] || 0);
-  }
-
   function sumValues(values) {
     return values.reduce((accumulator, value) => accumulator + Number(value || 0), 0);
   }
 
-  function sumClassColumns(counts) {
+  function sumClassColumns(countMap) {
+    const counts = Object.entries(countMap).map(([size, count]) => [Number(size), count]);
     return {
-      small: sumValues(counts.slice(0, 3)),
-      medium: sumValues(counts.slice(3, 8)),
-      large: sumValues(counts.slice(8)),
+      small: sumValues(counts.filter(([size]) => size < 3).map(([, count]) => count)),
+      medium: sumValues(counts.filter(([size]) => size >= 3 && size <= 5).map(([, count]) => count)),
+      large: sumValues(counts.filter(([size]) => size > 5).map(([, count]) => count)),
     };
   }
 
-  function getFollicleClassStyle(index, smallStyle, mediumStyle, largeStyle) {
-    if (index < 3) {
+  function getFollicleClassStyle(size, smallStyle, mediumStyle, largeStyle) {
+    if (size < 3) {
       return smallStyle;
     }
 
-    if (index < 8) {
+    if (size <= 5) {
       return mediumStyle;
     }
 
     return largeStyle;
   }
 
-  function buildVisitExportRecord(animal, visit) {
-    const leftCountsMap = buildSideBucketCounts(visit, "left", LEFT_BUCKETS);
-    const rightCountsMap = buildSideBucketCounts(visit, "right", RIGHT_BUCKETS);
-    const leftCounts = countMapToArray(leftCountsMap, LEFT_BUCKETS);
-    const rightCounts = countMapToArray(rightCountsMap, RIGHT_BUCKETS);
+  function formatMeasuredNumber(value) {
+    return String(value).replace(".", ",");
+  }
+
+  function buildVolumeExportValue(visit) {
+    const volumes = (visit.events || []).map((event) => exactPositiveNumber(event.volumeMl) ??
+      (/^ml$/i.test(String(event.unit || "").trim()) ? exactPositiveNumber(event.dose) : null)).filter((volume) => volume !== null);
+    if (volumes.length === 1) return volumes[0];
+    return volumes.map(formatMeasuredNumber).join("; ");
+  }
+
+  function countVisitCysts(visit) {
+    const sideCounts = ["left", "right"].map((side) => Math.max(
+      getSideStructures(visit, side).filter(isCystStructure).length,
+      Number(getSideCounts(visit, side).cysts) || 0
+    ));
+    return Math.max(sumValues(sideCounts), Number(visit.ovaries?.total?.cysts) || 0);
+  }
+
+  function buildAnimalExportRecord(animal) {
+    return {
+      animalId: getDisplayAnimalId(animal),
+      birthDate: parseDateForExcel(animal && animal.birthDate),
+      animalBodyConditionScore:
+        animal && animal.bodyConditionScore !== null && animal.bodyConditionScore !== undefined ? animal.bodyConditionScore : "",
+    };
+  }
+
+  function buildVisitExportRecord(animal, visit, useExact) {
+    const leftCounts = buildSideBucketCounts(visit, "left", LEFT_BUCKETS, useExact);
+    const rightCounts = buildSideBucketCounts(visit, "right", RIGHT_BUCKETS, useExact);
     const leftClassCounts = sumClassColumns(leftCounts);
     const rightClassCounts = sumClassColumns(rightCounts);
-    const totalFollicles = sumValues(leftCounts) + sumValues(rightCounts);
+    const totalFollicles = sumValues(Object.values(leftCounts)) + sumValues(Object.values(rightCounts));
     const smallFollicles = leftClassCounts.small + rightClassCounts.small;
     const mediumFollicles = leftClassCounts.medium + rightClassCounts.medium;
     const largeFollicles = leftClassCounts.large + rightClassCounts.large;
@@ -660,19 +689,16 @@
 
     return {
       rawVisit: visit,
-      animalId: getDisplayAnimalId(animal),
-      birthDate: parseDateForExcel(animal && animal.birthDate),
+      ...buildAnimalExportRecord(animal),
       ageMonthsAtVisit: calculateAgeMonthsAtVisit(animal && animal.birthDate, visit && visit.visitAt),
-      animalBodyConditionScore:
-        animal && animal.bodyConditionScore !== null && animal.bodyConditionScore !== undefined ? animal.bodyConditionScore : "",
       visitDateTime: parseVisitDateTimeForExcel(visit.visitAt),
       visitPurpose: visit && visit.visitPurpose ? visit.visitPurpose : "",
       operatorName: visit && visit.operatorName ? visit.operatorName : "",
       programType: visit && visit.protocolContext && visit.protocolContext.programType ? visit.protocolContext.programType : "",
       protocolName: visit && visit.protocolContext && visit.protocolContext.protocolName ? visit.protocolContext.protocolName : "",
       postPartumDays: getPostPartumDays(animal, visit),
-      leftSummary: buildSideSummary(visit, "left", LEFT_BUCKETS),
-      rightSummary: buildSideSummary(visit, "right", RIGHT_BUCKETS),
+      leftSummary: buildSideSummary(visit, "left", leftCounts, useExact),
+      rightSummary: buildSideSummary(visit, "right", rightCounts, useExact),
       leftCounts,
       rightCounts,
       totalFollicles,
@@ -681,6 +707,7 @@
       largeFollicles,
       corpusLuteumAreas: buildCorpusLuteumAreas(visit),
       ovulationCount: ovulationCount || "",
+      ...(useExact ? { volume: buildVolumeExportValue(visit), cystCount: countVisitCysts(visit) } : {}),
     };
   }
 
@@ -688,24 +715,52 @@
     return columns.map((column) => `${column}${rowNumber}`).join("+");
   }
 
-  function buildExportLayout(groups) {
+  function buildExportLayout(groups, includeGroup = false) {
     let maxCorpusLuteaCount = 0;
+    const leftSizes = new Set(includeGroup ? STANDARD_DIAMETERS : LEFT_BUCKETS);
+    const rightSizes = new Set(includeGroup ? STANDARD_DIAMETERS : RIGHT_BUCKETS);
 
     (groups || []).forEach((group) => {
       (group.visits || []).forEach((record) => {
         maxCorpusLuteaCount = Math.max(maxCorpusLuteaCount, (record.corpusLuteumAreas || []).length);
+        if (includeGroup) {
+          Object.keys(record.leftCounts).forEach((size) => leftSizes.add(Number(size)));
+          Object.keys(record.rightCounts).forEach((size) => rightSizes.add(Number(size)));
+        }
       });
     });
 
+    const leftDiameters = [...leftSizes].sort((a, b) => a - b);
+    const rightDiameters = [...rightSizes].sort((a, b) => a - b);
+    const firstLeftColumn = columnNumberFromName(includeGroup ? "K" : "I");
+    const firstRightColumn = firstLeftColumn + leftDiameters.length + 1;
+    const firstTotalsColumn = firstRightColumn + rightDiameters.length;
+    const firstDynamicColumn = firstTotalsColumn + 4;
+    const toColumns = (sizes, first) => sizes.map((_, index) => columnNameFromNumber(first + index));
+    const column = (name) => {
+      if (!includeGroup) return name;
+      const index = columnNumberFromName(name);
+      if (index <= 8) return columnNameFromNumber(index + (index <= 2 ? 1 : 2));
+      if (name === "V") return columnNameFromNumber(firstRightColumn - 1);
+      return columnNameFromNumber(firstTotalsColumn + index - columnNumberFromName("AJ"));
+    };
     const clColumns = [];
 
     for (let index = 0; index < maxCorpusLuteaCount; index += 1) {
-      clColumns.push(columnNameFromNumber(FIRST_DYNAMIC_COLUMN_INDEX + index));
+      clColumns.push(columnNameFromNumber(firstDynamicColumn + index));
     }
 
     return {
+      includeGroup,
+      column,
+      leftDiameters,
+      rightDiameters,
+      leftColumns: toColumns(leftDiameters, firstLeftColumn),
+      rightColumns: toColumns(rightDiameters, firstRightColumn),
+      firstDynamicColumn,
       clColumns,
-      ovulationCountColumn: columnNameFromNumber(FIRST_DYNAMIC_COLUMN_INDEX + clColumns.length),
+      ovulationCountColumn: columnNameFromNumber(firstDynamicColumn + clColumns.length),
+      cystColumn: includeGroup ? columnNameFromNumber(firstDynamicColumn + clColumns.length + 1) : null,
     };
   }
 
@@ -713,66 +768,87 @@
     const exportLayout = layout || buildExportLayout([]);
 
     exportLayout.clColumns.forEach((_, index) => {
-      worksheet.getColumn(FIRST_DYNAMIC_COLUMN_INDEX + index).width = CL_COLUMN_WIDTH;
+      worksheet.getColumn(exportLayout.firstDynamicColumn + index).width = CL_COLUMN_WIDTH;
     });
-    worksheet.getColumn(FIRST_DYNAMIC_COLUMN_INDEX + exportLayout.clColumns.length).width = OVULATION_COUNT_COLUMN_WIDTH;
+    worksheet.getColumn(exportLayout.ovulationCountColumn).width = OVULATION_COUNT_COLUMN_WIDTH;
+    if (exportLayout.cystColumn) worksheet.getColumn(exportLayout.cystColumn).width = 28;
   }
 
   function writeHeaderRows(worksheet, layout) {
     const exportLayout = layout || buildExportLayout([]);
+    const column = exportLayout.column;
+    const header = (name, row, value, style) => setCell(worksheet, `${column(name)}${row}`, value, style);
 
     worksheet.properties.defaultRowHeight = 21;
-    worksheet.views = [{ state: "frozen", ySplit: 1, topLeftCell: "A2", zoomScale: 70 }];
+    const headerHeight = exportLayout.includeGroup ? 2 : 1;
+    worksheet.views = [{ state: "frozen", ySplit: headerHeight, topLeftCell: `A${headerHeight + 1}`, zoomScale: 70 }];
 
-    for (let index = 0; index < COLUMN_WIDTHS.length; index += 1) {
-      worksheet.getColumn(index + 1).width = COLUMN_WIDTHS[index];
-    }
+    ["A", "B", "C", "D", "E", "F", "G", "H", "V", "AJ", "AK", "AL", "AM"].forEach((name) => {
+      worksheet.getColumn(column(name)).width = COLUMN_WIDTHS[columnNumberFromName(name) - 1];
+    });
+    [...exportLayout.leftColumns, ...exportLayout.rightColumns].forEach((name) => {
+      worksheet.getColumn(name).width = COLUMN_WIDTHS[columnNumberFromName("I") - 1];
+    });
     applyDynamicColumnWidths(worksheet, exportLayout);
 
-    worksheet.mergeCells("I1:T1");
-    worksheet.mergeCells("W1:AH1");
+    const leftHeaderEnd = exportLayout.includeGroup ? exportLayout.leftColumns.at(-1) : "T";
+    const rightHeaderEnd = exportLayout.includeGroup ? exportLayout.rightColumns.at(-1) : "AH";
+    worksheet.mergeCells(`${exportLayout.leftColumns[0]}1:${leftHeaderEnd}1`);
+    worksheet.mergeCells(`${exportLayout.rightColumns[0]}1:${rightHeaderEnd}1`);
 
-    setCell(worksheet, "A1", "n", STYLES.row1Index);
-    setCell(worksheet, "B1", "ID capo", STYLES.row1Header);
-    setCell(worksheet, "C1", "Data di nascita", STYLES.row1HeaderWrapped);
-    setCell(worksheet, "D1", "Data e ora ecografia", STYLES.row1DateWrapped);
-    setCell(worksheet, "E1", "Eta mesi", STYLES.row1HeaderWrapped);
-    setCell(worksheet, "F1", "BCS", STYLES.row1HeaderWrapped);
-    setCell(worksheet, "G1", "Giorni da ultimo parto", STYLES.row1HeaderWrapped);
-    setBlankStyledCell(worksheet, "H1", STYLES.row1Header);
-    setCell(worksheet, "I1", "OVAIO SINISTRO", STYLES.row1LeftGroup);
-    setBlankStyledCell(worksheet, "U1", STYLES.row1LeftGroup);
-    setCell(worksheet, "W1", "OVAIO DESTRO", STYLES.row1RightGroup);
-    setBlankStyledCell(worksheet, "AI1", STYLES.row1RightGroup);
+    const identificationHeaders = [
+      ["A", "n", STYLES.row1Index, STYLES.row2Index],
+      ["B", "ID capo", STYLES.row1Header, STYLES.row2Header],
+      ["C", "Data di nascita", STYLES.row1HeaderWrapped, STYLES.row2Wrapped],
+      ["D", "Data e ora ecografia", STYLES.row1DateWrapped, STYLES.row2Wrapped],
+      ["E", "Eta mesi", STYLES.row1HeaderWrapped, STYLES.row2Wrapped],
+      ["F", "BCS", STYLES.row1HeaderWrapped, STYLES.row2Wrapped],
+      ["G", "Giorni da ultimo parto", STYLES.row1HeaderWrapped, STYLES.row2Wrapped],
+    ];
+    for (const [name, value, row1Style, row2Style] of identificationHeaders) {
+      header(name, 1, exportLayout.includeGroup ? "" : value, row1Style);
+      const legacyRow2Style = name === "C" || name === "D" ? STYLES.row2Date : name === "A" ? STYLES.row2Index : STYLES.row2Header;
+      header(name, 2, exportLayout.includeGroup ? value : "", exportLayout.includeGroup ? row2Style : legacyRow2Style);
+    }
+    if (exportLayout.includeGroup) {
+      worksheet.getColumn(1).width = 28;
+      worksheet.getColumn(4).width = 24;
+      setBlankStyledCell(worksheet, "A1", STYLES.row1Header);
+      setCell(worksheet, "A2", "TRT/Gruppo", STYLES.row2Header);
+      setBlankStyledCell(worksheet, "D1", STYLES.row1Header);
+      setCell(worksheet, "D2", "Volume somministrato (mL)", STYLES.row2Wrapped);
+    }
+    header("H", 1, "", STYLES.row1Header);
+    setCell(worksheet, `${exportLayout.leftColumns[0]}1`, "OVAIO SINISTRO", STYLES.row1LeftGroup);
+    setCell(worksheet, `${exportLayout.rightColumns[0]}1`, "OVAIO DESTRO", STYLES.row1RightGroup);
+    if (!exportLayout.includeGroup) {
+      setBlankStyledCell(worksheet, "U1", STYLES.row1LeftGroup);
+      setBlankStyledCell(worksheet, "AI1", STYLES.row1RightGroup);
+    }
 
     worksheet.getRow(1).height = 34.5;
     worksheet.getRow(2).height = 43.5;
 
-    setBlankStyledCell(worksheet, "A2", STYLES.row2Index);
-    setBlankStyledCell(worksheet, "B2", STYLES.row2Header);
-    setBlankStyledCell(worksheet, "C2", STYLES.row2Date);
-    setBlankStyledCell(worksheet, "D2", STYLES.row2Date);
-    setBlankStyledCell(worksheet, "E2", STYLES.row2Header);
-    setBlankStyledCell(worksheet, "F2", STYLES.row2Header);
-    setBlankStyledCell(worksheet, "G2", STYLES.row2Header);
-    setCell(worksheet, "H2", "Ovaio SX", STYLES.row2Side);
+    header("H", 2, "Ovaio SX", STYLES.row2Side);
 
-    LEFT_COLUMNS.forEach((column, index) => {
-      const style = getFollicleClassStyle(index, STYLES.row2LeftSmall, STYLES.row2LeftMedium, STYLES.row2LeftLarge);
-      setCell(worksheet, `${column}2`, sizeLabel(LEFT_BUCKETS[index]), style);
+    exportLayout.leftColumns.forEach((name, index) => {
+      const size = exportLayout.leftDiameters[index];
+      const style = getFollicleClassStyle(size, STYLES.row2LeftSmall, STYLES.row2LeftMedium, STYLES.row2LeftLarge);
+      setCell(worksheet, `${name}2`, sizeLabel(size), style);
     });
 
-    setCell(worksheet, "V2", "Ovaio DX", STYLES.row2Side);
+    header("V", 2, "Ovaio DX", STYLES.row2Side);
 
-    RIGHT_COLUMNS.forEach((column, index) => {
-      const style = getFollicleClassStyle(index, STYLES.row2LeftSmall, STYLES.row2LeftMedium, STYLES.row2LeftLarge);
-      setCell(worksheet, `${column}2`, sizeLabel(RIGHT_BUCKETS[index]), style);
+    exportLayout.rightColumns.forEach((name, index) => {
+      const size = exportLayout.rightDiameters[index];
+      const style = getFollicleClassStyle(size, STYLES.row2LeftSmall, STYLES.row2LeftMedium, STYLES.row2LeftLarge);
+      setCell(worksheet, `${name}2`, sizeLabel(size), style);
     });
 
-    setCell(worksheet, "AJ2", "Follicoli totali", STYLES.row2Totals);
-    setCell(worksheet, "AK2", "Follicoli piccoli <3 mm", STYLES.row2LeftSmall);
-    setCell(worksheet, "AL2", "Follicoli medi 3-5 mm", STYLES.row2LeftMedium);
-    setCell(worksheet, "AM2", "Follicoli grandi >5 mm", STYLES.row2LeftLarge);
+    header("AJ", 2, "Follicoli totali", STYLES.row2Totals);
+    header("AK", 2, "Follicoli piccoli <3 mm", STYLES.row2LeftSmall);
+    header("AL", 2, "Follicoli medi 3-5 mm", STYLES.row2LeftMedium);
+    header("AM", 2, "Follicoli grandi >5 mm", STYLES.row2LeftLarge);
 
     exportLayout.clColumns.forEach((column, index) => {
       setBlankStyledCell(worksheet, `${column}1`, STYLES.row1Header);
@@ -780,97 +856,67 @@
     });
     setBlankStyledCell(worksheet, `${exportLayout.ovulationCountColumn}1`, STYLES.row1Header);
     setCell(worksheet, `${exportLayout.ovulationCountColumn}2`, "Ovulazioni", STYLES.row2Totals);
+    if (exportLayout.cystColumn) {
+      setBlankStyledCell(worksheet, `${exportLayout.cystColumn}1`, STYLES.row1Header);
+      setCell(worksheet, `${exportLayout.cystColumn}2`, "CISTI", STYLES.row2Cysts);
+    }
   }
 
   function writeDataRow(worksheet, rowNumber, record, animalIndex, showAnimalHeaders, layout) {
     const exportLayout = layout || buildExportLayout([]);
+    const data = record || {};
+    const hasVisit = Boolean(data.rawVisit);
+    const cell = (column, value, style) => setCell(worksheet, `${exportLayout.column(column)}${rowNumber}`, value, style);
 
-    setCell(worksheet, `A${rowNumber}`, showAnimalHeaders ? animalIndex : "", STYLES.dataIndex);
-    setCell(worksheet, `B${rowNumber}`, showAnimalHeaders ? record.animalId : "", STYLES.dataId);
-    setCell(worksheet, `C${rowNumber}`, showAnimalHeaders ? record.birthDate || "" : "", STYLES.dataBirthDate);
-    setCell(worksheet, `D${rowNumber}`, record.visitDateTime || "", STYLES.dataDate);
-    setCell(worksheet, `E${rowNumber}`, record.ageMonthsAtVisit, STYLES.dataAgeMonths);
-    setCell(worksheet, `F${rowNumber}`, showAnimalHeaders ? record.animalBodyConditionScore : "", STYLES.dataText);
-    setCell(worksheet, `G${rowNumber}`, record.postPartumDays, STYLES.dataText);
-    setCell(worksheet, `H${rowNumber}`, record.leftSummary, STYLES.dataText);
+    if (exportLayout.includeGroup) {
+      setCell(worksheet, `A${rowNumber}`, data.groupName || "", STYLES.dataGroup);
+      setCell(worksheet, `D${rowNumber}`, data.volume ?? "", STYLES.dataText);
+    }
+    cell("A", showAnimalHeaders ? animalIndex : "", STYLES.dataIndex);
+    cell("B", showAnimalHeaders ? data.animalId : "", STYLES.dataId);
+    cell("C", showAnimalHeaders ? data.birthDate || "" : "", STYLES.dataBirthDate);
+    cell("D", data.visitDateTime || "", STYLES.dataDate);
+    cell("E", data.ageMonthsAtVisit ?? "", STYLES.dataAgeMonths);
+    cell("F", showAnimalHeaders ? data.animalBodyConditionScore : "", STYLES.dataText);
+    cell("G", data.postPartumDays ?? "", STYLES.dataText);
+    cell("H", data.leftSummary ?? "", STYLES.dataText);
 
-    LEFT_COLUMNS.forEach((column, index) => {
-      const style = getFollicleClassStyle(index, STYLES.dataLeftSmall, STYLES.dataLeftMedium, STYLES.dataLeftLarge);
-      setCell(worksheet, `${column}${rowNumber}`, record.leftCounts[index], style);
+    exportLayout.leftColumns.forEach((name, index) => {
+      const size = exportLayout.leftDiameters[index];
+      const style = getFollicleClassStyle(size, STYLES.dataLeftSmall, STYLES.dataLeftMedium, STYLES.dataLeftLarge);
+      setCell(worksheet, `${name}${rowNumber}`, hasVisit ? data.leftCounts[size] || 0 : "", style);
     });
 
-    setCell(worksheet, `V${rowNumber}`, record.rightSummary, STYLES.dataText);
+    cell("V", data.rightSummary ?? "", STYLES.dataText);
 
-    RIGHT_COLUMNS.forEach((column, index) => {
-      const style = getFollicleClassStyle(index, STYLES.dataLeftSmall, STYLES.dataLeftMedium, STYLES.dataLeftLarge);
-      setCell(worksheet, `${column}${rowNumber}`, record.rightCounts[index], style);
+    exportLayout.rightColumns.forEach((name, index) => {
+      const size = exportLayout.rightDiameters[index];
+      const style = getFollicleClassStyle(size, STYLES.dataLeftSmall, STYLES.dataLeftMedium, STYLES.dataLeftLarge);
+      setCell(worksheet, `${name}${rowNumber}`, hasVisit ? data.rightCounts[size] || 0 : "", style);
     });
 
-    setCell(
-      worksheet,
-      `AJ${rowNumber}`,
-      { formula: formulaForColumns(LEFT_COLUMNS.concat(RIGHT_COLUMNS), rowNumber), result: record.totalFollicles },
-      STYLES.dataTotals
-    );
-    setCell(
-      worksheet,
-      `AK${rowNumber}`,
-      { formula: formulaForColumns(["I", "J", "K", "W", "X", "Y"], rowNumber), result: record.smallFollicles },
-      STYLES.dataLeftSmall
-    );
-    setCell(
-      worksheet,
-      `AL${rowNumber}`,
-      { formula: formulaForColumns(["L", "M", "N", "O", "P", "Z", "AA", "AB", "AC", "AD"], rowNumber), result: record.mediumFollicles },
-      STYLES.dataLeftMedium
-    );
-    setCell(
-      worksheet,
-      `AM${rowNumber}`,
-      { formula: formulaForColumns(["Q", "R", "S", "T", "U", "AE", "AF", "AG", "AH", "AI"], rowNumber), result: record.largeFollicles },
-      STYLES.dataLeftLarge
-    );
+    const ovarianColumns = (includesSize) => exportLayout.leftColumns.filter((_, index) => includesSize(exportLayout.leftDiameters[index]))
+      .concat(exportLayout.rightColumns.filter((_, index) => includesSize(exportLayout.rightDiameters[index])));
+    const total = (column, metric, columns, style) => {
+      cell(column, hasVisit ? {formula: formulaForColumns(columns, rowNumber), result: data[metric]} : "", style);
+    };
+    total("AJ", "totalFollicles", ovarianColumns(() => true), STYLES.dataTotals);
+    total("AK", "smallFollicles", ovarianColumns((size) => size < 3), STYLES.dataLeftSmall);
+    total("AL", "mediumFollicles", ovarianColumns((size) => size >= 3 && size <= 5), STYLES.dataLeftMedium);
+    total("AM", "largeFollicles", ovarianColumns((size) => size > 5), STYLES.dataLeftLarge);
 
     exportLayout.clColumns.forEach((column, index) => {
-      const value = (record.corpusLuteumAreas || [])[index];
+      const value = data.corpusLuteumAreas?.[index];
       setCell(worksheet, `${column}${rowNumber}`, value === undefined ? "" : value, STYLES.dataTotals);
     });
-    setCell(worksheet, `${exportLayout.ovulationCountColumn}${rowNumber}`, record.ovulationCount || "", STYLES.dataTotals);
+    setCell(worksheet, `${exportLayout.ovulationCountColumn}${rowNumber}`, data.ovulationCount || "", STYLES.dataTotals);
+    if (exportLayout.cystColumn) {
+      setCell(worksheet, `${exportLayout.cystColumn}${rowNumber}`, data.cystCount || "", STYLES.dataCysts);
+    }
   }
 
   function writeSeparatorRow(worksheet, rowNumber, layout) {
-    const exportLayout = layout || buildExportLayout([]);
-
-    setBlankStyledCell(worksheet, `A${rowNumber}`, STYLES.dataIndex);
-    setBlankStyledCell(worksheet, `B${rowNumber}`, STYLES.dataId);
-    setBlankStyledCell(worksheet, `C${rowNumber}`, STYLES.dataBirthDate);
-    setBlankStyledCell(worksheet, `D${rowNumber}`, STYLES.dataDate);
-    setBlankStyledCell(worksheet, `E${rowNumber}`, STYLES.dataAgeMonths);
-    setBlankStyledCell(worksheet, `F${rowNumber}`, STYLES.dataText);
-    setBlankStyledCell(worksheet, `G${rowNumber}`, STYLES.dataText);
-    setBlankStyledCell(worksheet, `H${rowNumber}`, STYLES.dataText);
-
-    LEFT_COLUMNS.forEach((column, index) => {
-      const style = getFollicleClassStyle(index, STYLES.dataLeftSmall, STYLES.dataLeftMedium, STYLES.dataLeftLarge);
-      setBlankStyledCell(worksheet, `${column}${rowNumber}`, style);
-    });
-
-    setBlankStyledCell(worksheet, `V${rowNumber}`, STYLES.dataText);
-
-    RIGHT_COLUMNS.forEach((column, index) => {
-      const style = getFollicleClassStyle(index, STYLES.dataLeftSmall, STYLES.dataLeftMedium, STYLES.dataLeftLarge);
-      setBlankStyledCell(worksheet, `${column}${rowNumber}`, style);
-    });
-
-    setBlankStyledCell(worksheet, `AJ${rowNumber}`, STYLES.dataTotals);
-    setBlankStyledCell(worksheet, `AK${rowNumber}`, STYLES.dataLeftSmall);
-    setBlankStyledCell(worksheet, `AL${rowNumber}`, STYLES.dataLeftMedium);
-    setBlankStyledCell(worksheet, `AM${rowNumber}`, STYLES.dataLeftLarge);
-
-    exportLayout.clColumns.forEach((column) => {
-      setBlankStyledCell(worksheet, `${column}${rowNumber}`, STYLES.dataTotals);
-    });
-    setBlankStyledCell(worksheet, `${exportLayout.ovulationCountColumn}${rowNumber}`, STYLES.dataTotals);
+    writeDataRow(worksheet, rowNumber, null, null, false, layout);
   }
 
   function sortAnimalsForExport(animals) {
@@ -931,25 +977,39 @@
     return true;
   }
 
-  async function collectExportGroups(filters) {
+  async function collectExportGroups(filters, { includeGroup = false, includeUnvisited = false } = {}) {
     const repository = app.data.repository;
     const clinicId = app.data.activeClinicId;
     const animals = sortAnimalsForExport(await repository.listAnimals(clinicId));
+    const sessions = includeGroup ? new Map((await repository.listSessions(clinicId)).map((session) => [session.id, session])) : null;
     const groups = [];
 
     for (let index = 0; index < animals.length; index += 1) {
       const animal = animals[index];
-      const visits = sortVisitsForExport(await repository.listAnimalVisits(clinicId, animal.id)).filter((visit) => {
+      const sessionId = getRecordSessionId(animal);
+      const sessionGroups = sessions?.get(sessionId)?.groups;
+      const groupName = Array.isArray(sessionGroups) && animal.groupId
+        ? sessionGroups.find((group) => group.id === animal.groupId)?.name || ""
+        : "";
+      const allVisits = await repository.listAnimalVisits(clinicId, animal.id);
+      const visits = sortVisitsForExport(allVisits).filter((visit) => {
         return matchesExportFilters(animal, visit, filters);
       });
 
       if (!visits.length) {
+        if (includeUnvisited && !allVisits.length && matchesExportFilters(animal, { sessionId }, filters)) {
+          groups.push({ animal, groupName, visits: [] });
+        }
         continue;
       }
 
       groups.push({
         animal,
-        visits: visits.map((visit) => buildVisitExportRecord(animal, visit)),
+        groupName: visits.every((visit) => getRecordSessionId(visit) === sessionId) ? groupName : "",
+        visits: visits.map((visit) => ({
+          ...buildVisitExportRecord(animal, visit, includeGroup),
+          groupName: getRecordSessionId(visit) === sessionId ? groupName : "",
+        })),
       });
     }
 
@@ -1366,7 +1426,7 @@
       side,
       "cyst",
       Math.max(0, (toFiniteNumber(counts.cysts) || 0) - afterFollicles.cysts),
-      () => ({ sizeMm: 8 })
+      () => ({ sizeMm: app.sessionGroups ? null : 8 })
     );
 
     return structures;
@@ -1567,8 +1627,9 @@
     const width = pageWidth - margin * 2;
     const height = PDF_LAYOUT.animalHeaderHeight;
     const title = `${animalIndex}. ${getDisplayAnimalId(animal) || "Animale"}${continued ? " (continua)" : ""}`;
+    const groupLabel = group.groupName ? `Gruppo: ${group.groupName} | ` : "";
     const metaLine1 =
-      `Allevamento: ${textOrDash(animal.farmName)} | Sessione: ${textOrDash(animal.sessionName)} | ` +
+      `${groupLabel}Allevamento: ${textOrDash(animal.farmName)} | Sessione: ${textOrDash(animal.sessionName)} | ` +
       `Specie: ${humanizePdfEnum("speciesLabels", animal.species, "Specie")} | Razza: ${textOrDash(animal.breed)}`;
     const metaLine2 =
       `Nascita: ${formatPdfDateOnly(animal.birthDate)} | Ultimo parto: ${formatPdfDateOnly(animal.lastParturitionDate)} | ` +
@@ -1786,8 +1847,10 @@
       const filters = buildExportFiltersFromDom();
       const fileName = buildSuggestedFileName(filters);
 
-      const groups = await collectExportGroups(filters);
-      const exportLayout = buildExportLayout(groups);
+      const includeGroup = Boolean(app.sessionGroups);
+      const includeUnvisited = includeGroup && !filters.dateFrom && !filters.dateTo && !filters.operatorName;
+      const groups = await collectExportGroups(filters, { includeGroup, includeUnvisited });
+      const exportLayout = buildExportLayout(groups, includeGroup);
       const workbook = new window.ExcelJS.Workbook();
       const worksheet = workbook.addWorksheet("Follicoli");
       let rowNumber = 3;
@@ -1802,17 +1865,26 @@
       for (let animalIndex = 0; animalIndex < groups.length; animalIndex += 1) {
         const group = groups[animalIndex];
 
+        if (!group.visits.length) {
+          writeDataRow(worksheet, rowNumber, { ...buildAnimalExportRecord(group.animal), groupName: group.groupName }, animalIndex + 1, true, exportLayout);
+          rowNumber += 1;
+        }
         for (let visitIndex = 0; visitIndex < group.visits.length; visitIndex += 1) {
-          writeDataRow(worksheet, rowNumber, group.visits[visitIndex], animalIndex + 1, visitIndex === 0, exportLayout);
+          writeDataRow(worksheet, rowNumber, group.visits[visitIndex], animalIndex + 1, includeGroup || visitIndex === 0, exportLayout);
           rowNumber += 1;
         }
 
-        writeSeparatorRow(worksheet, rowNumber, exportLayout);
-        rowNumber += 1;
+        if (!includeGroup) {
+          writeSeparatorRow(worksheet, rowNumber, exportLayout);
+          rowNumber += 1;
+        }
       }
 
       if (!groups.length) {
         writeSeparatorRow(worksheet, rowNumber, exportLayout);
+      }
+      if (includeGroup && groups.length) {
+        worksheet.autoFilter = `A2:${exportLayout.cystColumn}${rowNumber - 1}`;
       }
 
       const buffer = await workbook.xlsx.writeBuffer();
@@ -1834,7 +1906,7 @@
 
       const filters = buildExportFiltersFromDom();
       const fileName = buildSuggestedVisitImagesFileName(filters);
-      const groups = await collectExportGroups(filters);
+      const groups = await collectExportGroups(filters, { includeGroup: Boolean(app.sessionGroups) });
       const pdf = buildVisitImagesPdf(groups, filters);
       const buffer = pdf.output("arraybuffer");
       const saved = await savePdfBuffer(buffer, fileName);

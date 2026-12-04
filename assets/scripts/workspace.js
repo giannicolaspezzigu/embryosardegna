@@ -511,10 +511,12 @@
           const label = eventRecord.name || eventRecord.type || "Evento";
           const dateText = eventRecord.eventAt ? app.utils.formatShortDateTime(eventRecord.eventAt) : "-";
           const notes = eventRecord.notes || "Nessuna nota";
+          const volume = app.sessionGroups && Number.isFinite(eventRecord.volumeMl) ? ` | ${eventRecord.volumeMl.toLocaleString("it-IT")} mL` : "";
+          const specification = app.sessionGroups && eventRecord.administrationDetail ? ` | ${escapeHtml(eventRecord.administrationDetail)}` : "";
 
           return (
             '<div class="detail-structure-item">' +
-            `${escapeHtml(label)} | ${escapeHtml(dateText)} | ${escapeHtml(notes)}` +
+            `${escapeHtml(label)} | ${escapeHtml(dateText)}${volume}${specification} | ${escapeHtml(notes)}` +
             "</div>"
           );
         })
@@ -933,6 +935,11 @@
         return;
       }
 
+      const groupFields = app.sessionGroups?.readNewSessionFields();
+      if (groupFields === null) {
+        return;
+      }
+
       if (!(await app.visitEditor.confirmLeave())) {
         return;
       }
@@ -944,10 +951,12 @@
           name,
           code: refs.newSessionCodeInput.value.trim(),
           status: "active",
+          ...groupFields,
         });
 
         refs.newSessionNameInput.value = "";
         refs.newSessionCodeInput.value = "";
+        app.sessionGroups?.resetNewSessionFields();
         await this.activateSession(session.id, { leaveConfirmed: true });
       } catch (error) {
         console.error(error);
@@ -1472,6 +1481,7 @@
       refs.animalParityInput.value = "";
       refs.animalBirthDateInput.value = "";
       refs.animalLastParturitionDateInput.value = "";
+      app.sessionGroups?.populateNewAnimal(app.state.workspace.activeSession);
       refs.animalModal.classList.add("open");
       refs.animalCodeInput.focus();
     },
@@ -1584,6 +1594,11 @@
         return;
       }
 
+      const groupFields = app.sessionGroups?.readNewAnimalFields(activeSession);
+      if (groupFields === null) {
+        return;
+      }
+
       const payload = {
         clinicId: app.data.activeClinicId,
         sessionId: activeSession.id,
@@ -1599,6 +1614,7 @@
         lastParturitionDate: dateInputValueToIso(refs.animalLastParturitionDateInput.value),
         status: "active",
         updatedBy: "demo_user",
+        ...groupFields,
       };
 
       refs.saveAnimalBtn.disabled = true;

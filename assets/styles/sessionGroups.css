@@ -1,0 +1,66 @@
+.session-groups-legacy[hidden],
+.session-group-names[hidden],
+.session-group-assignment[hidden] {
+  display: none !important;
+}
+
+.session-group-names {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: .75rem;
+  max-height: 15rem;
+  padding: .25rem;
+  overflow: auto;
+}
+
+.session-group-row {
+  display: flex;
+  min-width: 0;
+  align-items: end;
+  gap: .375rem;
+}
+
+.session-group-row .form-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-group-row input {
+  width: 100%;
+}
+
+.session-group-remove {
+  flex: 0 0 2.5rem;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  font-size: 1.125rem;
+}
+
+.session-group-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg-secondary);
+}
+
+.session-group-dialog::backdrop {
+  background: var(--modal-scrim);
+}
+
+.session-group-dialog .form-field {
+  margin-block: .75rem;
+  overflow-wrap: anywhere;
+}
+
+.protocol-grid:has(#protocolVolumeField:not([hidden])) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+}
+
+.protocol-grid:has(#protocolVolumeField:not([hidden])) > .form-field :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}

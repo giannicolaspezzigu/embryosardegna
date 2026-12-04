@@ -2572,6 +2572,33 @@
     return session;
   };
 
+  SyncedEmbryoRepository.prototype.changeSessionGroups = async function (clinicId, sessionId, change) {
+    await this.ready();
+    const error = new Error("Prima di modificare i gruppi, attendi il completamento della sincronizzazione.");
+    error.code = "session-groups-changed";
+    if (!this.remote || clinicId !== this.defaultClinicId || !this.syncMeta.networkOnline ||
+        this.syncPromise || this.localFlushPromise || this.hasQueuedLocalWork() || this.changingSessionGroups) {
+      throw error;
+    }
+    this.changingSessionGroups = true;
+    try {
+      const result = await this.remote.changeSessionGroups(clinicId, sessionId, {...change, deviceId:this.syncMeta.deviceId});
+      const clinic = getClinicNodeFromStore(this.local.store, clinicId);
+      if (clinic?.sessions?.[sessionId] && !this.hasQueuedLocalWork()) {
+        clinic.sessions[sessionId] = result.session;
+        for (const updated of result.animals) {
+          const node = clinic.animals[updated.id];
+          if (node?.record?.sessionId === sessionId) node.record = updated;
+        }
+        await this.persistState();
+        this.emitDataChange({reason:"session-groups"});
+      }
+      return deepClone(result.session);
+    } finally {
+      this.changingSessionGroups = false;
+    }
+  };
+
   SyncedEmbryoRepository.prototype.deleteSession = async function (clinicId, sessionId, options) {
     await this.ready();
 

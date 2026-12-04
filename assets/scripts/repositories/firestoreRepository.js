@@ -31,6 +31,24 @@
     return (record && record.sessionId) || app.domain.modelUtils.UNASSIGNED_SESSION_ID;
   }
 
+  function groupList(session) {
+    return Array.isArray(session.groups) ? session.groups.map((group) => ({id:group?.id, name:group?.name})) : [];
+  }
+
+  function groupConflict() {
+    const error = new Error("Gruppi o anagrafiche cambiati sul server. Sincronizza e riprova.");
+    error.code = "session-groups-changed";
+    return error;
+  }
+
+  function keepValidGroup(animal, session, previous) {
+    if (session && Array.isArray(session.groups) && animal.groupId && !session.groups.some(({id}) => id === animal.groupId)) {
+      animal.groupId = previous?.sessionId === animal.sessionId && session.groups.some(({id}) => id === previous.groupId)
+        ? previous.groupId : "";
+      animal.groupName = "";
+    }
+  }
+
   function getVisitTimestamp(visit) {
     const timestamp = visit && visit.visitAt ? new Date(visit.visitAt).getTime() : NaN;
     return Number.isFinite(timestamp) ? timestamp : null;
@@ -510,6 +528,65 @@
     return this.getSession(clinicId, sessionId);
   };
 
+  FirestoreEmbryoRepository.prototype.changeSessionGroups = async function (clinicId, sessionId, change) {
+    const {groups, expectedGroups, expectedSessionName, assignments = [], requireAllAnimals = false, deviceId} = change;
+    if (!sessionId || sessionId === app.domain.modelUtils.UNASSIGNED_SESSION_ID ||
+        !Array.isArray(groups) || !Array.isArray(expectedGroups) || !Array.isArray(assignments) ||
+        groups.length > 50 || assignments.length > 450 || (requireAllAnimals && !expectedSessionName)) {
+      throw groupConflict();
+    }
+    const nextGroups = groupList({groups});
+    const ids = new Set(nextGroups.map(({id}) => id));
+    const names = new Set(nextGroups.map(({name}) => typeof name === "string" && name.trim().toLowerCase()));
+    const byId = new Map(assignments.map((entry) => [entry.id, entry]));
+    if (ids.size !== nextGroups.length || names.size !== nextGroups.length || byId.size !== assignments.length ||
+        nextGroups.some(({id, name}) => typeof id !== "string" || !id.trim() || typeof name !== "string" || !name.trim() || name.length > 80) ||
+        assignments.some(({id, groupId}) => typeof id !== "string" || !id || typeof groupId !== "string" || (groupId && !ids.has(groupId)))) {
+      throw groupConflict();
+    }
+    await this.ready();
+    const sessionRef = this.sessionRef(clinicId, sessionId);
+    const revision = this.animalIdentityRevisionRef(clinicId, sessionId);
+    return this.db.runTransaction(async (tx) => {
+      const sessionDoc = await tx.get(sessionRef);
+      await tx.get(revision);
+      if (!sessionDoc.exists || JSON.stringify(groupList(sessionDoc.data())) !== JSON.stringify(groupList({groups:expectedGroups}))) {
+        throw groupConflict();
+      }
+      const session = sessionDoc.data();
+      if (expectedSessionName && session.name !== expectedSessionName) throw groupConflict();
+      const removed = new Set(groupList(session).filter(({id}) => !ids.has(id)).map(({id}) => id));
+      if (removed.size || requireAllAnimals) {
+        const members = await this.listAnimalsInSessionFromServer(clinicId, sessionId);
+        const required = requireAllAnimals ? members : members.filter(({groupId}) => removed.has(groupId));
+        if (required.some(({id}) => !byId.has(id)) || (requireAllAnimals && required.length !== byId.size)) throw groupConflict();
+      }
+      const records = await Promise.all(assignments.map(async (assignment) => {
+        const ref = this.animalRef(clinicId, assignment.id);
+        const snap = await tx.get(ref);
+        const animal = snap.exists ? snap.data() : null;
+        if (!animal || animal.deletedAt || animal.sessionId !== sessionId ||
+            String(animal.animalCode) !== String(assignment.animalCode) ||
+            (animal.groupId || "") !== (assignment.expectedGroupId || "")) {
+          throw groupConflict();
+        }
+        return {ref, animal, assignment};
+      }));
+      const marker = createClinicSyncMarker(deviceId);
+      const stamp = (record) => new Date(Math.max(Date.parse(marker.syncUpdatedAt), (Date.parse(record.updatedAt) || 0) + 1)).toISOString();
+      const patch = {groups:nextGroups, updatedAt:stamp(session)};
+      const animals = records.map(({ref, animal, assignment}) => {
+        const fields = {groupId:assignment.groupId, groupName:"", updatedAt:stamp(animal)};
+        tx.update(ref, fields);
+        return app.domain.normalizers.animal({...animal, ...fields, id:assignment.id});
+      });
+      tx.update(sessionRef, patch);
+      tx.set(revision, {revision:app.domain.modelUtils.createId("identity")}, {merge:true});
+      tx.set(this.clinicRef(clinicId), marker, {merge:true});
+      return {session:app.domain.normalizers.session({...session, ...patch}), animals};
+    });
+  };
+
   FirestoreEmbryoRepository.prototype.deleteSession = async function (clinicId, sessionId, options) {
     const settings = options || {};
     const resolvedClinicId = clinicId || this.defaultClinicId;
@@ -641,6 +718,7 @@
         if (!session.exists) {
           throw repositories.animalIdentityConflict(animal, "sessione non piu disponibile sul server");
         }
+        keepValidGroup(animal, session.data());
       }
       if (own.exists) {
         repositories.assertCompatibleAnimalIdentity(animal, app.domain.normalizers.animal(own.data()));
@@ -686,15 +764,19 @@
       await transaction.get(revision);
       const own = await transaction.get(ref);
       const previous = own.exists ? app.domain.normalizers.animal(own.data()) : null;
-      if (!previous || !repositories.sameAnimalSessionCode(previous, animal)) {
-        if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID) {
-          const session = await transaction.get(this.sessionRef(clinicId, sessionId));
-          if (!session.exists) {
-            throw repositories.animalIdentityConflict(animal, "sessione da ripristinare non presente sul server");
-          }
+      const identityChanged = !previous || !repositories.sameAnimalSessionCode(previous, animal);
+      if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID && (identityChanged || animal.groupId !== previous?.groupId)) {
+        const session = await transaction.get(this.sessionRef(clinicId, sessionId));
+        if (!session.exists) {
+          throw repositories.animalIdentityConflict(animal, "sessione da ripristinare non presente sul server");
         }
+        keepValidGroup(animal, session.data(), previous);
+      }
+      if (identityChanged) {
         const animals = await this.listAnimalsInSessionFromServer(clinicId, sessionId);
         repositories.assertRestorableAnimalCode(animals, animal, previous, peerIds);
+      }
+      if (identityChanged || previous.groupId !== animal.groupId) {
         transaction.set(revision, { revision: app.domain.modelUtils.createId("identity") });
       }
       transaction.set(ref, animal);
@@ -721,12 +803,18 @@
       }
       const existingAnimal = app.domain.normalizers.animal(document.data());
       const normalizedAnimal = app.domain.normalizers.animal(app.domain.helpers.mergeDeep(existingAnimal, nextPatch));
-      if (!repositories.sameAnimalSessionCode(existingAnimal, normalizedAnimal)) {
+      const identityChanged = !repositories.sameAnimalSessionCode(existingAnimal, normalizedAnimal);
+      const groupChanged = existingAnimal.groupId !== normalizedAnimal.groupId;
+      if (identityChanged || groupChanged) {
         const sessionId = normalizedAnimal.sessionId;
         const scopes = [...new Set([existingAnimal.sessionId, sessionId])];
         const revisions = scopes.map((scope) => this.animalIdentityRevisionRef(clinicId, scope));
         await Promise.all(revisions.map((ref) => transaction.get(ref)));
-        if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID || sessionId === existingAnimal.sessionId) {
+        if (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID && (groupChanged || normalizedAnimal.groupId)) {
+          const target = await transaction.get(this.sessionRef(clinicId, sessionId));
+          keepValidGroup(normalizedAnimal, target.exists ? target.data() : null, existingAnimal);
+        }
+        if (identityChanged && (sessionId !== app.domain.modelUtils.UNASSIGNED_SESSION_ID || sessionId === existingAnimal.sessionId)) {
           const animals = await this.listAnimalsInSessionFromServer(clinicId, sessionId);
           repositories.assertUniqueAnimalCode(animals, normalizedAnimal, existingAnimal);
         }

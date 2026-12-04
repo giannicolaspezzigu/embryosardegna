@@ -355,6 +355,9 @@
     output.name = normalizeString(output.name, "");
     output.dose = normalizeString(output.dose, "");
     output.unit = normalizeString(output.unit, "");
+    const volumeMl = normalizeNullableNumber(output.volumeMl);
+    output.volumeMl = Number.isFinite(volumeMl) && volumeMl > 0 ? volumeMl : null;
+    output.administrationDetail = normalizeString(output.administrationDetail, "").trim();
     output.route = normalizeString(output.route, "");
     output.notes = normalizeString(output.notes, "");
     output.createdAt = normalizeDateLike(output.createdAt, domain.modelUtils.nowIso());

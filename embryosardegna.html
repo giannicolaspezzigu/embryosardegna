@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Embryo Sardegna - Follicular Dynamic Evaluation</title>
 <link rel="icon" type="image/jpeg" href="assets/images/embryosardegna-logo.jpg">
-<link rel="stylesheet" href="assets/styles/app.css?v=1.5-ui4">
+<link rel="stylesheet" href="assets/styles/app.css?v=1.51">
+<link rel="stylesheet" href="assets/styles/sessionGroups.css?v=1.51">
 </head>
 <body data-theme="dark">
 <script>
@@ -73,7 +74,7 @@
           <span class="clinic-switcher-label">Clinica</span>
           <select class="clinic-switcher-select" id="clinicSelect" aria-label="Clinica attiva"></select>
         </div>
-        <button class="version-info-btn" id="versionInfoBtn" type="button" title="Version information">v1.5</button>
+        <button class="version-info-btn" id="versionInfoBtn" type="button" title="Version information">v1.51</button>
         <button class="header-logout-btn" id="logoutBtn" type="button">Esci</button>
       </div>
       <div class="header-status">
@@ -565,6 +566,27 @@
                 <span>Nome evento</span>
                 <input type="text" id="protocolEventNameInput" placeholder="es: eCG, ET, CIDR removal">
               </label>
+              <label class="form-field" id="protocolVolumeField" hidden>
+                <span>Volume somministrato (mL)</span>
+                <select id="protocolVolumeInput">
+                  <option value="">Non indicato</option>
+                  <option value="1">1 mL</option>
+                  <option value="1.7">1,7 mL</option>
+                  <option value="2">2 mL</option>
+                  <option value="2.3">2,3 mL</option>
+                  <option value="3">3 mL</option>
+                  <option value="4">4 mL</option>
+                  <option value="custom">Altro volume</option>
+                </select>
+              </label>
+              <label class="form-field" id="protocolVolumeCustomField" hidden>
+                <span>Altro volume (mL)</span>
+                <input type="text" inputmode="decimal" id="protocolVolumeCustomInput">
+              </label>
+              <label class="form-field" id="protocolVolumeDetailField" hidden>
+                <span>Specifica (opzionale)</span>
+                <input type="text" id="protocolVolumeDetailInput" maxlength="160">
+              </label>
               <label class="form-field protocol-wide">
                 <span>Note evento</span>
                 <input type="text" id="protocolEventNotesInput" placeholder="es: transfer su corno ipsilaterale al CL">
@@ -1014,6 +1036,21 @@
   </form>
 </dialog>
 
+<dialog class="modal-box confirmation-dialog cl-area-dialog" id="cystModal" aria-labelledby="cystModalTitle">
+  <form id="cystSizeForm">
+    <h3 id="cystModalTitle">Cisti</h3>
+    <label class="form-field">
+      Diametro (mm)
+      <input type="text" inputmode="decimal" id="cystSizeInput" aria-describedby="cystSizeError" autofocus>
+    </label>
+    <p class="cl-area-error" id="cystSizeError" role="alert"></p>
+    <div class="modal-btns">
+      <button class="mb-ok" type="submit">Conferma</button>
+      <button class="mb-skip" id="skipCystSizeBtn" type="button">Senza misura</button>
+    </div>
+  </form>
+</dialog>
+
 <div class="modal-bg" id="attachmentModal">
   <div class="modal-box modal-box-attachment">
     <div class="attachment-modal-head">
@@ -1065,7 +1102,7 @@
     <div class="version-info-stack">
       <div class="version-info-row">
         <span>Version</span>
-        <strong id="versionInfoVersion">1.5</strong>
+        <strong id="versionInfoVersion">1.51</strong>
       </div>
       <div class="version-info-row">
         <span>Release year</span>
@@ -1085,12 +1122,12 @@
 
 <div id="toast"></div>
 
-<script src="assets/scripts/state.js?v=1.5"></script>
+<script src="assets/scripts/state.js?v=1.51"></script>
 <script src="assets/scripts/utils.js?v=1.5"></script>
 <script src="assets/scripts/platform.js?v=1.5"></script>
 <script src="assets/scripts/domain/enums.js?v=1.5"></script>
-<script src="assets/scripts/domain/models.js?v=1.5"></script>
-<script src="assets/scripts/domain/normalizers.js?v=1.5"></script>
+<script src="assets/scripts/domain/models.js?v=1.51"></script>
+<script src="assets/scripts/domain/normalizers.js?v=1.51"></script>
 <script src="assets/scripts/repositories/runtimeConfig.js?v=1.5"></script>
 <script src="https://www.gstatic.com/firebasejs/12.7.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/12.7.0/firebase-auth-compat.js"></script>
@@ -1098,26 +1135,27 @@
 <script src="assets/scripts/auth.js?v=1.5"></script>
 <script src="assets/scripts/repositories/contract.js?v=1.5"></script>
 <script src="assets/scripts/repositories/mockRepository.js?v=1.5"></script>
-<script src="assets/scripts/repositories/firestoreRepository.js?v=1.5"></script>
+<script src="assets/scripts/repositories/firestoreRepository.js?v=1.51"></script>
 <script src="assets/scripts/repositories/localPersistence.js?v=1.5"></script>
-<script src="assets/scripts/repositories/syncedRepository.js?v=1.5"></script>
+<script src="assets/scripts/repositories/syncedRepository.js?v=1.51"></script>
 <script src="assets/scripts/repositories/bootstrap.js?v=1.5"></script>
-<script src="assets/scripts/dom.js?v=1.5-ui4"></script>
+<script src="assets/scripts/dom.js?v=1.51"></script>
 <script src="assets/scripts/theme.js?v=1.5"></script>
 <script src="assets/scripts/session.js?v=1.5"></script>
 <script src="assets/scripts/ui.js?v=1.5-ui3"></script>
-<script src="assets/scripts/canvas.js?v=1.5"></script>
+<script src="assets/scripts/canvas.js?v=1.51"></script>
 <script src="assets/scripts/voice.js?v=1.5"></script>
 <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
-<script src="assets/scripts/export.js?v=1.5"></script>
+<script src="assets/scripts/export.js?v=1.51"></script>
 <script src="assets/scripts/backup.js?v=1.5"></script>
 <script src="assets/scripts/navigation.js?v=1.5-ui4"></script>
 <script src="assets/scripts/attachmentViewer.js?v=1.5"></script>
-<script src="assets/scripts/workspace.js?v=1.5-ui4"></script>
-<script src="assets/scripts/managementView.js?v=1.5"></script>
+<script src="assets/scripts/workspace.js?v=1.51"></script>
+<script src="assets/scripts/managementView.js?v=1.51"></script>
 <script src="assets/scripts/analyticsView.js?v=1.5"></script>
-<script src="assets/scripts/visitEditor.js?v=1.5-ui3"></script>
-<script src="assets/scripts/app.js?v=1.5"></script>
+<script src="assets/scripts/visitEditor.js?v=1.51"></script>
+<script src="assets/scripts/sessionGroups.js?v=1.51"></script>
+<script src="assets/scripts/app.js?v=1.51"></script>
 </body>
 </html>

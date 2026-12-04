@@ -277,6 +277,8 @@
       name: "",
       dose: "",
       unit: "",
+      volumeMl: null,
+      administrationDetail: "",
       route: "",
       notes: "",
       createdAt: nowIso(),

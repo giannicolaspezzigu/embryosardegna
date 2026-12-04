@@ -87,6 +87,7 @@
     refs.managementSessionStartDateInput.disabled = true;
     refs.managementSessionEndDateInput.disabled = true;
     refs.managementSessionNotesInput.value = selectedSession ? selectedSession.notes || "" : "";
+    app.sessionGroups?.populateManagementSession(selectedSession, isUnassigned);
     refs.saveManagementSessionBtn.disabled = !selectedSession || isUnassigned;
     refs.deleteManagementSessionBtn.disabled = !selectedSession || isUnassigned;
   }
@@ -105,6 +106,7 @@
     refs.managementAnimalSessionInput.innerHTML = buildSessionOptions(animalSessionId);
     refs.managementAnimalSessionInput.value = animalSessionId || app.domain.modelUtils.UNASSIGNED_SESSION_ID;
     refs.managementAnimalSessionInput.disabled = !animal;
+    app.sessionGroups?.populateManagementAnimal(getSessionById(animalSessionId), animal);
     refs.managementAnimalRoleInput.value = animal ? animal.reproductiveRole || "recipient" : "recipient";
     refs.managementAnimalParityInput.value = animal && animal.parity !== null && animal.parity !== undefined ? animal.parity : "";
     refs.managementAnimalBirthDateInput.value = animal ? isoToDateInputValue(animal.birthDate) : "";
@@ -330,6 +332,11 @@
         return;
       }
 
+      const groupFields = app.sessionGroups?.readManagementSessionFields({ creating: true });
+      if (groupFields === null) {
+        return;
+      }
+
       if (!(await app.visitEditor.confirmLeave())) {
         return;
       }
@@ -337,7 +344,7 @@
       app.dom.refs.createManagementSessionBtn.disabled = true;
 
       try {
-        const session = await app.workspace.createSession(payload);
+        const session = await app.workspace.createSession({ ...payload, ...groupFields });
         await app.workspace.activateSession(session.id, { silent: true, leaveConfirmed: true });
         populateSessionForm(session);
         app.ui.toast("Sessione creata");
@@ -364,6 +371,11 @@
         return;
       }
 
+      const groupFields = app.sessionGroups?.readManagementSessionFields();
+      if (groupFields === null) {
+        return;
+      }
+
       const isChangingSession = sessionId !== app.state.context.activeSessionId;
       if (isChangingSession && !(await app.visitEditor.confirmLeave())) {
         return;
@@ -372,14 +384,19 @@
       app.dom.refs.saveManagementSessionBtn.disabled = true;
 
       try {
-        const session = await app.data.repository.updateSession(sessionId, payload, { clinicId: app.data.activeClinicId });
+        const session = app.sessionGroups
+          ? await app.sessionGroups.saveManagementSession(sessionId, { ...payload, ...groupFields })
+          : await app.data.repository.updateSession(sessionId, payload, { clinicId: app.data.activeClinicId });
+        if (!session) {
+          return;
+        }
         await app.workspace.loadSessions();
         await app.workspace.activateSession(session.id, { silent: true, leaveConfirmed: isChangingSession });
         populateSessionForm(session);
         app.ui.toast("Sessione aggiornata");
       } catch (error) {
         console.error(error);
-        app.ui.toast("Errore durante l'aggiornamento della sessione", "warn");
+        app.ui.toast(error.code === "session-groups-changed" ? error.message : "Errore durante l'aggiornamento della sessione", "warn");
       } finally {
         app.dom.refs.saveManagementSessionBtn.disabled = false;
       }
@@ -522,6 +539,10 @@
       }
 
       const selectedSession = getSessionById(app.dom.refs.managementAnimalSessionInput.value);
+      const groupFields = app.sessionGroups?.readManagementAnimalFields(selectedSession, animal);
+      if (groupFields === null) {
+        return;
+      }
       const patch = {
         animalCode: app.dom.refs.managementAnimalCodeInput.value.trim() || animal.animalCode,
         displayName: app.dom.refs.managementAnimalCodeInput.value.trim() || animal.displayName || animal.animalCode,
@@ -536,6 +557,7 @@
         lastParturitionDate: dateInputValueToIso(app.dom.refs.managementAnimalLastParturitionDateInput.value),
         notes: app.dom.refs.managementAnimalNotesInput.value.trim(),
         updatedBy: "demo_user",
+        ...groupFields,
       };
 
       const isLeavingAnimal = patch.sessionId !== app.state.context.activeSessionId;

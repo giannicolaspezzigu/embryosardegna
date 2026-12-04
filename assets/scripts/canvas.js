@@ -18,6 +18,7 @@
   }
 
   const clAreaFormatter = new Intl.NumberFormat("it-IT", { maximumFractionDigits: 6, useGrouping: false });
+  let pendingCyst = null;
 
   function parseCLArea(value) {
     const text = value.trim();
@@ -52,6 +53,27 @@
         this.closeCLModal();
       });
       skipClBtn.addEventListener("click", () => this.skipCL());
+
+      const { cystModal, cystSizeForm, cystSizeInput, cystSizeError, skipCystSizeBtn } = app.dom.refs;
+      if (app.sessionGroups && cystModal) {
+        cystSizeForm.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const size = parseCLArea(cystSizeInput.value);
+          if (!Number.isFinite(size) || size <= 0) {
+            cystSizeError.textContent = "Inserisci un diametro maggiore di zero.";
+            cystSizeInput.setAttribute("aria-invalid", "true");
+            cystSizeInput.focus();
+            return;
+          }
+          this.addPendingCyst(size);
+        });
+        cystSizeInput.addEventListener("input", () => {
+          cystSizeError.textContent = "";
+          cystSizeInput.removeAttribute("aria-invalid");
+        });
+        skipCystSizeBtn.addEventListener("click", () => this.addPendingCyst(null));
+        cystModal.addEventListener("close", () => { if (!cystModal.open) pendingCyst = null; });
+      }
 
       this.drawAll();
     },
@@ -281,6 +303,15 @@
       }
 
       if (app.state.selection.type === "cyst") {
+        const { cystModal, cystSizeInput, cystSizeError } = app.dom.refs;
+        if (app.sessionGroups && cystModal) {
+          pendingCyst = { side, x: position.x, y: position.y, source: "tap" };
+          cystSizeInput.value = "";
+          cystSizeError.textContent = "";
+          cystSizeInput.removeAttribute("aria-invalid");
+          cystModal.showModal();
+          return;
+        }
         const size = app.stateApi.getSelectedSize() || 6;
 
         app.session.addStructure(side, {
@@ -295,6 +326,23 @@
         app.ui.addLog(side, `Cisti ${size}mm`, "tap");
         app.ui.toast(`Cisti -> Ovaio ${app.utils.sideLabel(side)}`, "warn");
       }
+    },
+
+    closeCystModal() {
+      pendingCyst = null;
+      if (app.dom.refs.cystModal?.open) app.dom.refs.cystModal.close();
+    },
+
+    addPendingCyst(size) {
+      if (!pendingCyst) return;
+      const {side, ...position} = pendingCyst;
+      app.session.addStructure(side, { ...position, type: "cyst", size });
+      this.drawSide(side);
+      markEditorDirty();
+      const label = size === null ? "Cisti" : `Cisti ${clAreaFormatter.format(size)} mm`;
+      app.ui.addLog(side, label, "tap");
+      app.ui.toast(`${label} -> Ovaio ${app.utils.shortSideLabel(side)}`);
+      this.closeCystModal();
     },
 
     handleDrop(side, event) {
