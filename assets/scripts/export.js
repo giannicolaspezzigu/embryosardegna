@@ -120,6 +120,7 @@
       row1DateWrapped: withFont(base(paleYellowSoft), 14, true, true),
       row1LeftGroup: withFont(base(leftBlue), 11, true, false),
       row1RightGroup: withFont(base(rightPink), 11, true, false),
+      row1TotalsGroup: withFont(base(totalGreenSoft), 11, true, false),
       row2Index: withFont(base(paleYellow), 16, true, false),
       row2Header: withFont(base(paleYellow), 14, true, false),
       row2Date: base(paleYellow),
@@ -129,7 +130,10 @@
       row2LeftMedium: withFont(base(mediumYellow), 11, true, true),
       row2LeftLarge: withFont(base(rightPinkSoft), 11, true, true),
       row2Totals: withFont(base(totalGreen), 11, true, true),
-      row2Cysts: withFont(base("FFF2B8B8"), 11, true, true),
+      row2Cysts: {
+        ...withFont(base("FFAC2032"), 11, true, true),
+        font: {name: "Aptos Narrow", size: 11, bold: true, color: {argb: "FFFFFFFF"}},
+      },
       dataIndex: withFont(base(paleYellowSoft), 16, true, false),
       dataId: withFont(base(paleYellowSoft), 14, true, false),
       dataDate: Object.assign(base(paleYellowSoft), {
@@ -137,6 +141,7 @@
       }),
       dataText: base(paleYellowSoft),
       dataGroup: withFont(base(paleYellowSoft), 11, false, true),
+      dataOvary: withFont(base(paleYellowSoft), 11, false, true),
       dataCysts: withFont(base("FFFFE3E3"), 11, false, true),
       dataAgeMonths: Object.assign(base(paleYellowSoft), {
         numFmt: "0.0",
@@ -771,7 +776,19 @@
       worksheet.getColumn(exportLayout.firstDynamicColumn + index).width = CL_COLUMN_WIDTH;
     });
     worksheet.getColumn(exportLayout.ovulationCountColumn).width = OVULATION_COUNT_COLUMN_WIDTH;
-    if (exportLayout.cystColumn) worksheet.getColumn(exportLayout.cystColumn).width = 28;
+    if (exportLayout.cystColumn) worksheet.getColumn(exportLayout.cystColumn).width = 10;
+  }
+
+  function writeClinicalBands(worksheet, layout) {
+    const band = (first, last, label, style) => {
+      worksheet.mergeCells(`${first}1:${last}1`);
+      setCell(worksheet, `${first}1`, label, style);
+    };
+    band("A", "C", "CAPO E TRATTAMENTO", STYLES.row1Header);
+    band("D", "I", "DATI CLINICI", STYLES.row1Header);
+    band(layout.column("AJ"), layout.ovulationCountColumn, "TOTALI E RILIEVI", STYLES.row1TotalsGroup);
+    worksheet.getRow(1).height = 23;
+    worksheet.getRow(2).height = 34.5;
   }
 
   function writeHeaderRows(worksheet, layout) {
@@ -779,15 +796,16 @@
     const column = exportLayout.column;
     const header = (name, row, value, style) => setCell(worksheet, `${column(name)}${row}`, value, style);
 
-    worksheet.properties.defaultRowHeight = 21;
-    const headerHeight = exportLayout.includeGroup ? 2 : 1;
-    worksheet.views = [{ state: "frozen", ySplit: headerHeight, topLeftCell: `A${headerHeight + 1}`, zoomScale: 70 }];
+    worksheet.properties.defaultRowHeight = exportLayout.includeGroup ? 18 : 21;
+    worksheet.views = exportLayout.includeGroup
+      ? [{state: "frozen", xSplit: 3, ySplit: 2, topLeftCell: "D3", showGridLines: false, zoomScale: 75}]
+      : [{state: "frozen", ySplit: 1, topLeftCell: "A2", zoomScale: 70}];
 
     ["A", "B", "C", "D", "E", "F", "G", "H", "V", "AJ", "AK", "AL", "AM"].forEach((name) => {
       worksheet.getColumn(column(name)).width = COLUMN_WIDTHS[columnNumberFromName(name) - 1];
     });
     [...exportLayout.leftColumns, ...exportLayout.rightColumns].forEach((name) => {
-      worksheet.getColumn(name).width = COLUMN_WIDTHS[columnNumberFromName("I") - 1];
+      worksheet.getColumn(name).width = exportLayout.includeGroup ? 7.25 : COLUMN_WIDTHS[columnNumberFromName("I") - 1];
     });
     applyDynamicColumnWidths(worksheet, exportLayout);
 
@@ -811,8 +829,10 @@
       header(name, 2, exportLayout.includeGroup ? value : "", exportLayout.includeGroup ? row2Style : legacyRow2Style);
     }
     if (exportLayout.includeGroup) {
-      worksheet.getColumn(1).width = 28;
-      worksheet.getColumn(4).width = 24;
+      [["A",23],["B",6],["C",12],["D",22],["F",22],["G",10.5],["H",8],["I",15],
+        [column("H"),26],[column("V"),26]].forEach(([name, width]) => {
+        worksheet.getColumn(name).width = width;
+      });
       setBlankStyledCell(worksheet, "A1", STYLES.row1Header);
       setCell(worksheet, "A2", "TRT/Gruppo", STYLES.row2Header);
       setBlankStyledCell(worksheet, "D1", STYLES.row1Header);
@@ -859,6 +879,18 @@
     if (exportLayout.cystColumn) {
       setBlankStyledCell(worksheet, `${exportLayout.cystColumn}1`, STYLES.row1Header);
       setCell(worksheet, `${exportLayout.cystColumn}2`, "CISTI", STYLES.row2Cysts);
+      writeClinicalBands(worksheet, exportLayout);
+    }
+  }
+
+  function styleClinicalRow(worksheet, number, record, firstOfAnimal) {
+    const row = worksheet.getRow(number);
+    const length = Math.max(record.leftSummary?.length || 0, record.rightSummary?.length || 0);
+    if (length > 28) row.height = Math.ceil(length / 27) * 13 + 5;
+    if (firstOfAnimal && number > 3) {
+      row.eachCell({includeEmpty: true}, (cell) => {
+        cell.border = {...cell.border, top: {style: "medium", color: {argb: "FF778997"}}};
+      });
     }
   }
 
@@ -879,7 +911,7 @@
     cell("E", data.ageMonthsAtVisit ?? "", STYLES.dataAgeMonths);
     cell("F", showAnimalHeaders ? data.animalBodyConditionScore : "", STYLES.dataText);
     cell("G", data.postPartumDays ?? "", STYLES.dataText);
-    cell("H", data.leftSummary ?? "", STYLES.dataText);
+    cell("H", data.leftSummary ?? "", exportLayout.includeGroup ? STYLES.dataOvary : STYLES.dataText);
 
     exportLayout.leftColumns.forEach((name, index) => {
       const size = exportLayout.leftDiameters[index];
@@ -887,7 +919,7 @@
       setCell(worksheet, `${name}${rowNumber}`, hasVisit ? data.leftCounts[size] || 0 : "", style);
     });
 
-    cell("V", data.rightSummary ?? "", STYLES.dataText);
+    cell("V", data.rightSummary ?? "", exportLayout.includeGroup ? STYLES.dataOvary : STYLES.dataText);
 
     exportLayout.rightColumns.forEach((name, index) => {
       const size = exportLayout.rightDiameters[index];
@@ -1867,10 +1899,12 @@
 
         if (!group.visits.length) {
           writeDataRow(worksheet, rowNumber, { ...buildAnimalExportRecord(group.animal), groupName: group.groupName }, animalIndex + 1, true, exportLayout);
+          if (includeGroup) styleClinicalRow(worksheet, rowNumber, {}, true);
           rowNumber += 1;
         }
         for (let visitIndex = 0; visitIndex < group.visits.length; visitIndex += 1) {
           writeDataRow(worksheet, rowNumber, group.visits[visitIndex], animalIndex + 1, includeGroup || visitIndex === 0, exportLayout);
+          if (includeGroup) styleClinicalRow(worksheet, rowNumber, group.visits[visitIndex], visitIndex === 0);
           rowNumber += 1;
         }
 
